@@ -14,6 +14,27 @@ import { invalidateBatched } from "../query-batch";
 import type { Page, Transfer, TransferRequest } from "../types";
 import { useSocketStatus, privateStaleTime } from "./socket";
 
+type TransferHistory = InfiniteData<Page<Transfer>, string | null>;
+
+function mergeTransferHead(old: TransferHistory, fresh: Page<Transfer>): TransferHistory {
+  const first = { pages: [fresh], pageParams: [null] };
+  if (old.pages.length === 1 || !fresh.page.has_more) return first;
+
+  const seen = new Set(fresh.data.map(row => row.transfer_id));
+  let overlap = false;
+  const pages = old.pages.map((page, index) => {
+    if (!page.data.some(row => seen.has(row.transfer_id))) {
+      return index ? page : { ...page, data: [...fresh.data, ...page.data] };
+    }
+    overlap = true;
+    const remaining = page.data.filter(row => !seen.has(row.transfer_id));
+    return { ...page, data: index ? remaining : [...fresh.data, ...remaining] };
+  });
+  // A full page of new transfers can hide a gap. Keep the server's fresh
+  // cursor so "load more" cannot skip straight past the missing rows.
+  return overlap ? { ...old, pages } : first;
+}
+
 export function useTransfers(scope: "mine" | "approval" = "mine", limit = 50) {
   const privateStatus = useSocketStatus("private");
   const queryClient = useQueryClient();
@@ -32,24 +53,16 @@ export function useTransfers(scope: "mine" | "approval" = "mine", limit = 50) {
   const head = useQuery({
     queryKey: headKey,
     queryFn: async ({ signal }) => {
-      const before = queryClient.getQueryData<InfiniteData<Page<Transfer>>>(queryKey)?.pages[0];
+      const before = queryClient.getQueryState<TransferHistory>(queryKey);
       const fresh = await apiPage<Transfer>(`/api/v1/transfers${buildQuery({ scope, limit })}`, { signal });
-      queryClient.setQueryData<InfiniteData<Page<Transfer>, string | null>>(queryKey, (old) => {
-        // A full refresh or a socket recovery that finished in the meantime wins.
-        if (!old?.pages.length || old.pages[0] !== before) return old;
-        if (!fresh.page.has_more) return { pages: [fresh], pageParams: [null] };
-        const seen = new Set(fresh.data.map((transfer) => transfer.transfer_id));
-        return {
-          ...old,
-          pages: old.pages.map((page, index) => ({
-            ...page,
-            ...(index === 0 && old.pages.length === 1 ? fresh : {}),
-            data: index === 0
-              ? [...fresh.data, ...(old.pages.length > 1 ? page.data.filter((transfer) => !seen.has(transfer.transfer_id)) : [])]
-              : page.data.filter((transfer) => !seen.has(transfer.transfer_id)),
-          })),
-        };
-      });
+      const current = queryClient.getQueryState<TransferHistory>(queryKey);
+      // Structural sharing can retain the first page through a full refresh.
+      // A stale poll must not overwrite it or clear an invalidation.
+      if (!signal.aborted && current?.data?.pages.length && current.fetchStatus === "idle" &&
+          !current.isInvalidated && current.dataUpdateCount === before?.dataUpdateCount &&
+          current.data === before.data) {
+        queryClient.setQueryData(queryKey, mergeTransferHead(current.data, fresh));
+      }
       return fresh;
     },
     initialData: () => history.data?.pages[0],

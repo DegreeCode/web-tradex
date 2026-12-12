@@ -57,7 +57,9 @@ export function composeCachedInstruments(symbols: MarketSymbol[], queryClient: Q
 }
 
 export function findCachedTicker(queryClient: QueryClient, symbol: string): Ticker | undefined {
-  return queryClient.getQueryData<Ticker[]>(["ticker-cache"])?.find((ticker) => ticker.symbol === symbol);
+  const tickers = queryClient.getQueryData<Ticker[]>(["ticker-cache"]);
+  const index = tickers && symbolSlots(tickers).get(symbol);
+  return index === undefined ? undefined : tickers?.[index];
 }
 
 /** Re-composes a mounted instrument detail; unmounted symbols compose on demand. */
@@ -136,8 +138,8 @@ export function applySymbolToQueryCaches(queryClient: QueryClient, symbol: Marke
   const ticker = findCachedTicker(queryClient, symbol.symbol);
   updateMarketData<Instrument[]>(queryClient, ["instruments"], (old) => {
     if (!old) return old;
-    const index = old.findIndex((instrument) => instrument.symbol === symbol.symbol);
-    if (index < 0) return [...old, applyTradePriceOverlay(composeInstrument(symbol, ticker))];
+    const index = symbolSlots(old).get(symbol.symbol);
+    if (index === undefined) return [...old, applyTradePriceOverlay(composeInstrument(symbol, ticker))];
     const row = old[index];
     const next = retainInstrument(row, applyTradePriceOverlay(composeInstrument(symbol, ticker ?? row)));
     if (row === next) return old;

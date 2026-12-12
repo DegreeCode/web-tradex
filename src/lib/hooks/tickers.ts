@@ -13,6 +13,7 @@ import {
   writeMarketStateCache,
 } from "../market-cache";
 import { configureMarketLists, updateMarketData } from "../market/query-data";
+import { retainSymbolOrder, symbolSlots } from "../metadata/lookup";
 import { isSignedIn } from "../session-mode";
 import { fetchAllPages } from "../symbol-metadata";
 import type { Instrument, Ticker, WsFrame } from "../types";
@@ -37,18 +38,43 @@ function sameTicker(left: Ticker, right: Ticker): boolean {
 
 function snapshotRows(old: Ticker[] | undefined, changed: ReadonlyMap<string, LiveTicker>): Ticker[] {
   const next: Ticker[] = [];
-  let previous: Map<string, Ticker> | undefined;
   for (const ticker of changed.values()) {
     if (ticker.deleted) continue;
     let before = old?.[next.length];
     if (old && before?.symbol !== ticker.symbol) {
       // Only index a previous snapshot if the server reordered or added rows.
-      previous ??= new Map(old.map(row => [row.symbol, row]));
-      before = previous.get(ticker.symbol);
+      const index = symbolSlots(old).get(ticker.symbol);
+      before = index === undefined ? undefined : old[index];
     }
     next.push(before && sameTicker(before, ticker) ? before : ticker);
   }
   return old?.length === next.length && old.every((row, index) => row === next[index]) ? old : next;
+}
+
+/** Index immutable arrays once. Most frames only replace a handful of prices. */
+function patchRows<T extends Ticker>(
+  old: T[],
+  changed: ReadonlyMap<string, LiveTicker>,
+  merge: (row: T, update: Ticker) => T,
+  add?: (update: Ticker) => T,
+): T[] {
+  const slots = symbolSlots(old);
+  let next: T[] | undefined;
+  let removed = false;
+  for (const [symbol, update] of changed) {
+    const index = slots.get(symbol);
+    if (update.deleted) {
+      if (index !== undefined) removed = true;
+    } else if (index === undefined) {
+      if (add) (next ??= old.slice()).push(add(update));
+    } else if (!sameTicker(old[index], update)) {
+      next ??= old.slice();
+      next[index] = merge(old[index], update);
+    }
+  }
+  if (removed) return (next ?? old).filter(row => !changed.get(row.symbol)?.deleted);
+  if (next) retainSymbolOrder(old, next);
+  return next ?? old;
 }
 
 /** Small deltas use exact keys. Large frames visit only the cached detail views. */
@@ -90,40 +116,10 @@ export function applyTickers(queryClient: QueryClient, rows: LiveTicker[], snaps
   configureMarketLists(queryClient);
   updateMarketData<Ticker[]>(queryClient, ["ticker-cache"], (old) => {
     if (snapshot || !old) return snapshotRows(old, changed);
-    const additions = new Set(changed.keys());
-    let next: Ticker[] | undefined;
-    old.forEach((ticker, index) => {
-      additions.delete(ticker.symbol);
-      const update = changed.get(ticker.symbol);
-      if (update?.deleted) {
-        next ??= old.slice(0, index);
-        return;
-      }
-      const row = update && !sameTicker(ticker, update) ? update : ticker;
-      if (row !== ticker) next ??= old.slice(0, index);
-      next?.push(row);
-    });
-    for (const symbol of additions) {
-      const ticker = changed.get(symbol)!;
-      if (!ticker.deleted) (next ??= old.slice()).push(ticker);
-    }
-    return next ?? old;
+    return patchRows(old, changed, (_, update) => update, update => update);
   });
-  updateMarketData<Instrument[]>(queryClient, ["instruments"], (old) => {
-    if (!old) return old;
-    let next: Instrument[] | undefined;
-    old.forEach((instrument, index) => {
-      const update = changed.get(instrument.symbol);
-      if (update?.deleted) {
-        next ??= old.slice(0, index);
-        return;
-      }
-      const row = update && !sameTicker(instrument, update) ? { ...instrument, ...update } : instrument;
-      if (row !== instrument) next ??= old.slice(0, index);
-      next?.push(row);
-    });
-    return next ?? old;
-  });
+  updateMarketData<Instrument[]>(queryClient, ["instruments"], old =>
+    old && patchRows(old, changed, (row, update) => ({ ...row, ...update })));
   patchDetails(queryClient, changed);
 }
 

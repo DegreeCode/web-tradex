@@ -114,6 +114,10 @@ sha256 해시로 허용하며(`script-src 'unsafe-inline'` 없음), `connect-src
 송금은 조회 가능한 경우 `exchange/info.transfer.fee_ppm`으로 수수료를 표시하고 금액+수수료를 검증하며,
 주식 수수료는 추정값이고 추정할 수 없으면 서버 판정을 따릅니다.
 
+개인 소켓이 끊겨 있는 동안 송금 내역은 30초마다 첫 페이지만 조회합니다. 이미 읽은 내역과
+겹치는 거래가 있으면 ID로 합치고, 한 페이지가 전부 새 거래이면 새 커서부터 이어 읽습니다.
+수동 갱신이나 변경 알림이 먼저 처리됐으면 이전 조회 결과를 버립니다.
+
 ## 둘러보기 (비로그인)
 
 로그인하지 않아도 마켓(`/market`)과 종목 상세(`/market/symbol`)는 볼 수 있습니다. 로그인 화면의
@@ -162,6 +166,8 @@ sha256 해시로 허용하며(`script-src 'unsafe-inline'` 없음), `connect-src
 | private | `margin.*` | 마진 | 포지션·잔고 무효화 |
 | private | `listing.updated`, `issuance.created` | 마켓 | 해당 종목 기본정보 갱신 |
 | private | `inquiry.replied`, `inquiry.opened` | 고객센터 | 문의 목록·상세 무효화 |
+
+시세 변경분은 심볼별 위치를 찾아 바뀐 행만 교체합니다. 종목 추가·삭제나 재정렬 후에는 새 목록의 위치를 다시 계산합니다.
 
 두 소켓 모두 로그인 상태에서만 열리고(둘러보기는 위의 REST 폴링), private 소켓은 로그아웃 시 닫힙니다. 공개 시세·체결·시장 상태·공시는
 WS 연결 중 중복 폴링을 멈추고, 연결 종료나 sequence gap에서 REST snapshot으로 복구합니다.

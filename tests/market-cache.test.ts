@@ -147,8 +147,8 @@ test("transfer outage polling fetches one page with three pages loaded", async (
   // Render again with the loaded history, as the mounted hook does.
   renderHook(client, () => useTransfers());
   const head = client.getQueryCache().find({ queryKey: ["transfer-head", "mine", 50] });
-  if (head) await client.fetchQuery({ ...head.options, staleTime: 0 } as never);
-  else await observer.refetch();
+  assert.ok(head);
+  await client.fetchQuery({ ...head.options, staleTime: 0 } as never);
   assert.equal(requests, 1);
   assert.equal((client.getQueryData(query.queryKey) as { pages: unknown[] }).pages.length, 3);
 });
@@ -210,11 +210,30 @@ test("a completed full transfer refresh wins over an older in-flight head poll",
   const head = client.getQueryCache().find({ queryKey: ["transfer-head", "mine", 50] })!;
   const refresh = client.fetchQuery({ ...head.options, staleTime: 0 } as never);
   await pending;
-  const newer = { ...first, pages: [{ ...first.pages[0], data: [{ transfer_id: "a", status: "COMPLETED" }] }] };
-  client.setQueryData(key, newer);
-  release(Response.json(first.pages[0]));
+  // A newer full refresh can produce the same object via structural sharing.
+  client.setQueryData(key, structuredClone(first));
+  const updated = client.getQueryState(key)!.dataUpdateCount;
+  release(Response.json({ ...first.pages[0], data: [{ transfer_id: "old", status: "PENDING" }] }));
   await refresh;
-  assert.deepEqual(client.getQueryData(key), newer);
+  assert.deepEqual(client.getQueryData(key), first);
+  assert.equal(client.getQueryState(key)!.dataUpdateCount, updated);
+});
+
+test("a full page of new transfers resumes at the fresh cursor instead of skipping a gap", async (t) => {
+  const client = new QueryClient();
+  t.after(() => client.clear());
+  const key = ["transfers", "mine", 2];
+  const transfers = (ids: string[], cursor: string) => ({
+    data: ids.map(transfer_id => ({ transfer_id })),
+    page: { has_more: true, next_cursor: cursor },
+  });
+  client.setQueryData(key, { pages: [transfers(["a", "b"], "b"), transfers(["c", "d"], "d")], pageParams: [null, "b"] });
+  const fresh = transfers(["new2", "new1"], "new1");
+  t.mock.method(globalThis, "fetch", async () => Response.json(fresh));
+  renderHook(client, () => useTransfers("mine", 2));
+  const head = client.getQueryCache().find({ queryKey: ["transfer-head", "mine", 2] })!;
+  await client.fetchQuery({ ...head.options, staleTime: 0 } as never);
+  assert.deepEqual(client.getQueryData(key), { pages: [fresh], pageParams: [null] });
 });
 
 test("an exhaustive polled transfer head removes obsolete approval history", async (t) => {
@@ -336,4 +355,24 @@ test("an identical ticker recovers its invalidated lists and errored detail", as
   applyTickers(client, [row]);
   assert.equal(client.getQueryState(["instruments"])?.isInvalidated, false);
   assert.equal(client.getQueryState(key)?.status, "success");
+});
+
+test("price patches follow the latest symbol order after additions, deletions and metadata replacement", (t) => {
+  const client = new QueryClient();
+  t.after(() => client.clear());
+  const [a, b, c] = ["A.M", "B.M", "C.M"].map(name => composeInstrument({ ...symbol, symbol: name }));
+  client.setQueryData(["instruments"], [a, b]);
+  applyTickers(client, [a, b], true);
+  applyTickers(client, [{ ...a, last_price: "2" }]);
+  applyTickers(client, [{ ...a, deleted: true }, c]);
+  applyTickers(client, [{ ...b, last_price: "3" }]);
+  const prices = (key: string) => client.getQueryData<Ticker[]>([key])!.map(row => [row.symbol, row.last_price]);
+  assert.deepEqual(prices("ticker-cache"), [["B.M", "3"], ["C.M", "0"]]);
+  assert.deepEqual(prices("instruments"), [["B.M", "3"]]);
+  client.setQueryData(["instruments"], [c, b]);
+  applyTickers(client, [c, b], true);
+  applyTickers(client, [{ ...b, last_price: "4" }]);
+  for (const key of ["ticker-cache", "instruments"]) {
+    assert.deepEqual(prices(key), [["C.M", "0"], ["B.M", "4"]]);
+  }
 });
