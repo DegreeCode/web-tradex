@@ -3,6 +3,7 @@
  * stream, and falls back to a REST refetch whenever a trade cannot be merged.
  */
 import type { QueryClient } from "@tanstack/react-query";
+import { clearTradePriceOverlay } from "./market/state";
 
 import {
   advanceCandlePage, applyTradeToCandlePage, isCandleInterval,
@@ -44,7 +45,11 @@ export function retainCandleRuntime(symbol: string): () => void {
       return;
     }
     runtimeConsumers.delete(symbol);
-    if (candleTradeRuntimes.get(symbol) === runtime) candleTradeRuntimes.delete(symbol);
+    if (candleTradeRuntimes.get(symbol) === runtime) {
+      candleTradeRuntimes.delete(symbol);
+      // Further ticker updates must not be masked by the last trade of a closed chart.
+      clearTradePriceOverlay(symbol);
+    }
   };
 }
 
@@ -89,17 +94,14 @@ export function updateCachedCandleQueries(
   }
   let updated = false;
   let needsRecovery = false;
-  for (const [queryKey, unknownPage] of queryClient.getQueriesData<unknown>({
-    queryKey: ["candles", symbol],
-  })) {
-    if (!Array.isArray(queryKey) || queryKey[1] !== symbol) continue;
+  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["candles", symbol], type: "active" })) {
+    const { queryKey } = query;
+    const unknownPage = query.state.data;
     const interval = queryKey[2];
     const limit = queryKey[3];
     if (!isCandleInterval(interval) || typeof limit !== "number" || !Number.isInteger(limit)) continue;
-    const query = queryClient.getQueryCache().find({ queryKey, exact: true });
-    if (!query?.isActive()) continue;
     if (query.state.fetchStatus === "fetching") {
-      const pending = candleFetchTrades.get(JSON.stringify(queryKey));
+      const pending = candleFetchTrades.get(query.queryHash);
       if (pending) pending.push(count === undefined ? trade : { ...trade, candleTradeCount: count });
       else needsRecovery = true;
       continue;
@@ -122,11 +124,9 @@ export function updateCachedCandleQueries(
       }
     } else if (result.data) {
       updated = true;
-      const nextData = result.data;
-      queryClient.setQueryData<CandlePage>(queryKey, (current) => {
-        if (!current) return current;
-        return replaceCandlePageData(current, nextData);
-      });
+      const page = unknownPage as CandlePage;
+      const next = replaceCandlePageData(page, result.data);
+      if (next !== page || query.state.isInvalidated) queryClient.setQueryData(queryKey, next);
     }
   }
   return { updated, needsRecovery };
@@ -150,10 +150,11 @@ export function reconcileCandleTradeSnapshot(
   }
   const reconcileIdle = !runtime.snapshotReady || runtime.awaitingSnapshotRecovery;
   let needsRecovery = false;
-  for (const [key, page] of queryClient.getQueriesData<CandlePage>({ queryKey: ["candles", symbol] })) {
-    const query = queryClient.getQueryCache().find({ queryKey: key, exact: true });
-    if (!query?.isActive() || !isCandleInterval(key[2])) continue;
-    const pending = candleFetchTrades.get(JSON.stringify(key));
+  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["candles", symbol], type: "active" })) {
+    const key = query.queryKey;
+    if (!isCandleInterval(key[2])) continue;
+    const page = query.state.data as CandlePage | undefined;
+    const pending = candleFetchTrades.get(query.queryHash);
     if (pending) {
       pending.push(...sorted);
       // A truncated snapshot may omit the beginning of the REST replay tail.
@@ -243,7 +244,6 @@ export function startCandleClock(
 ): () => void {
   const clock = options.clock ?? browserCandleClock;
   const queryKey = ["candles", symbol, interval, limit] as const;
-  const fetchKey = JSON.stringify(queryKey);
   const query = queryClient.getQueryCache().find({ queryKey, exact: true });
   if (!query) return () => undefined;
   let cancelTimer: (() => void) | undefined;
@@ -262,7 +262,7 @@ export function startCandleClock(
     const runtime = options.respectRecovery === false ? undefined : candleTradeRuntimes.get(symbol);
     // A fetch owns its snapshot and buffered WS replay. Recovery can span the
     // REST completion and the next WS snapshot, so check both runtime flags.
-    const busy = query.state.fetchStatus !== "idle" || candleFetchTrades.has(fetchKey) ||
+    const busy = query.state.fetchStatus !== "idle" || candleFetchTrades.has(query.queryHash) ||
       runtime?.recoveryInFlight || runtime?.awaitingSnapshotRecovery ||
       Boolean(runtime?.pendingSequences.size);
     if (!busy) {

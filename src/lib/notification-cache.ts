@@ -2,7 +2,7 @@
  * Applies notification changes (private frames and read mutations) to every
  * cached notification list without refetching what is already complete.
  */
-import type { QueryClient, QueryKey } from "@tanstack/react-query";
+import { replaceEqualDeep, type QueryClient, type QueryKey } from "@tanstack/react-query";
 
 import { apiPage } from "./api";
 import type { Notification, Page, WsFrame } from "./types";
@@ -87,26 +87,32 @@ function insertNotification(rows: Notification[], incoming: Notification): Notif
   return index < 0 ? [...rows, incoming] : [...rows.slice(0, index), incoming, ...rows.slice(index)];
 }
 
-function mergeNotificationRows(
-  rows: Notification[],
-  incoming: Notification,
-  unreadOnly: boolean,
-  allowInsert: boolean,
+function patchPageRows(
+  page: NotificationPage, index: number, incoming: Notification, unreadOnly: boolean,
 ): Notification[] {
-  const index = rows.findIndex((row) => row.notification_id === incoming.notification_id);
-  const existing = index >= 0 ? rows[index] : undefined;
-  if (existing && incoming.version < existing.version) return rows;
+  const rows = page.data;
+  const existing = rows[index];
+  if (existing && existing.version > incoming.version) return rows;
   if (unreadOnly && incoming.read) {
-    return existing ? rows.filter((_, i) => i !== index) : rows;
+    if (!existing) return rows;
+    const next = rows.slice();
+    next.splice(index, 1);
+    return next;
   }
-  let next = rows;
   if (existing && existing.pinned === incoming.pinned) {
-    // Edits keep their place in the server order.
-    next = rows.map((row, i) => (i === index ? incoming : row));
-  } else if (existing || allowInsert) {
-    next = insertNotification(rows.filter((row) => row !== existing), incoming);
+    const row = replaceEqualDeep(existing, incoming);
+    if (row === existing) return rows;
+    const next = rows.slice();
+    next[index] = row;
+    return next;
   }
-  return next;
+  const oldest = rows.at(-1);
+  if (!existing && page.page.has_more && oldest && !incoming.pinned &&
+      createdTime(incoming) < createdTime(oldest)) return rows;
+  if (!existing) return insertNotification(rows, incoming);
+  const otherRows = rows.slice();
+  otherRows.splice(index, 1);
+  return insertNotification(otherRows, incoming);
 }
 
 function notificationPages(value: unknown): Page<Notification>[] {
@@ -136,62 +142,63 @@ export async function fetchNextNotificationPage<T extends { data?: unknown }>(qu
   return query.fetchNextPage();
 }
 
-/**
- * A pin change moves a row to where the server's pin order puts it, which a
- * partially loaded list can't place, so such lists are refetched instead.
- */
+// Locate every loaded copy once. Overlapping REST pages can contain the same ID.
+function locateNotification(value: unknown, incoming: Notification) {
+  const record = value as { pages?: NotificationPage[]; pageParams?: unknown[] } | null;
+  const list = record?.pages;
+  const infinite = Array.isArray(list);
+  const pages = infinite ? list : [value as NotificationPage];
+  let existing: Notification | undefined;
+  const indices = pages.map(page => {
+    if (!Array.isArray(page?.data) || !page.page) return -1;
+    const index = page.data.findIndex(row => row.notification_id === incoming.notification_id);
+    if (index >= 0) existing ??= page.data[index];
+    return index;
+  });
+  const stale = Boolean(existing && incoming.version < existing.version);
+  const refetch = Boolean(existing && !stale && existing.pinned !== incoming.pinned &&
+    (pages.length > 1 || pages[0]?.page?.has_more));
+  return { record, pages, infinite, indices, existing, stale, refetch };
+}
+
+/** A partial list cannot place a changed pin in the server's pin order. */
 export function pinChangeNeedsRefetch(value: unknown, incoming: Notification): boolean {
-  const pages = notificationPages(value);
-  const existing = pages.map((page) => page.data.find((row) =>
-    row.notification_id === incoming.notification_id)).find(Boolean);
-  if (!existing || existing.pinned === incoming.pinned || incoming.version < existing.version) return false;
-  return pages.length > 1 || Boolean(pages[0]?.page?.has_more);
+  return locateNotification(value, incoming).refetch;
+}
+
+function patchNotification(
+  value: unknown, incoming: Notification, unreadOnly: boolean, allowInsert: boolean, limit: number,
+  location: ReturnType<typeof locateNotification>,
+): unknown {
+  const { record, infinite, pages, indices, existing, stale } = location;
+  if (stale && infinite) return value;
+  let nextPages: NotificationPage[] | undefined;
+  for (let i = 0; i < pages.length; i++) {
+    const page = pages[i];
+    if (!Array.isArray(page?.data) || !page.page) continue;
+    const apply = indices[i] >= 0 || (!existing && allowInsert && i === 0);
+    const data = apply ? patchPageRows(page, indices[i], incoming, unreadOnly) : page.data;
+    const overflow = data.length > limit;
+    if (!overflow && data === page.data) continue;
+    const next = overflow
+      ? { ...page, data: data.slice(0, limit), liveOverflow: true as const, page: { ...page.page, has_more: true } }
+      : { ...page, data };
+    if (!infinite) return next;
+    (nextPages ??= pages.slice())[i] = next;
+  }
+  // Once the head is trimmed its old cursor would skip displaced rows.
+  const head = (nextPages ?? pages)[0];
+  if (pages.length > 1 && head?.liveOverflow) {
+    return { ...record, pages: [head],
+      ...(Array.isArray(record?.pageParams) ? { pageParams: record.pageParams.slice(0, 1) } : {}) };
+  }
+  return nextPages ? { ...record, pages: nextPages } : value;
 }
 
 export function updateNotificationCache(
-  value: unknown,
-  incoming: Notification,
-  unreadOnly: boolean,
-  allowInsert = true,
-  limit = 50,
+  value: unknown, incoming: Notification, unreadOnly: boolean, allowInsert = true, limit = 50,
 ): unknown {
-  if (!value || typeof value !== "object") return value;
-  const record = value as Record<string, unknown>;
-  if (Array.isArray(record.pages)) {
-    const pages = record.pages as unknown[];
-    const existing = notificationPages(value).map((page) => page.data.find((row) =>
-      row.notification_id === incoming.notification_id)).find(Boolean);
-    // A row loaded on a later page must be edited there, never also inserted
-    // into the first page. Its version guards the whole list against replay.
-    if (existing && incoming.version < existing.version) return value;
-    const nextPages = pages.map((page, index) => updateNotificationCache(
-      page, incoming, unreadOnly, allowInsert && index === 0 && !existing, limit,
-    ));
-    // History starts beyond the original cursor, leaving a visible gap after
-    // head trimming. Drop it until pagination refreshes that boundary.
-    const collapse = nextPages.length > 1 && notificationCacheNeedsRefresh(nextPages[0]);
-    return {
-      ...record,
-      pages: collapse ? nextPages.slice(0, 1) : nextPages,
-      ...(collapse && Array.isArray(record.pageParams) ? { pageParams: record.pageParams.slice(0, 1) } : {}),
-    };
-  }
-  if (Array.isArray(record.data) && record.page && typeof record.page === "object") {
-    const rows = record.data as Notification[];
-    const oldest = rows.at(-1);
-    // An edit from beyond this cursor boundary belongs to a later page. Only
-    // a genuinely newer row (or a new pin) may extend a truncated list head.
-    const withinPage = !(record.page as Page<Notification>["page"]).has_more || !oldest ||
-      incoming.pinned || createdTime(incoming) >= createdTime(oldest);
-    const data = mergeNotificationRows(rows, incoming, unreadOnly, allowInsert && withinPage);
-    const overflow = data.length > limit;
-    return {
-      ...record,
-      data: overflow ? data.slice(0, limit) : data,
-      ...(overflow ? { liveOverflow: true, page: { ...record.page, has_more: true } } : {}),
-    };
-  }
-  return value;
+  return patchNotification(value, incoming, unreadOnly, allowInsert, limit, locateNotification(value, incoming));
 }
 
 export function updateNotificationCaches(
@@ -200,15 +207,19 @@ export function updateNotificationCaches(
 ): void {
   publishNotificationChange(queryClient, (page, allowInsert, laterPageIds, limit) =>
     updateNotificationCache(page, incoming, false, allowInsert && !laterPageIds.has(incoming.notification_id), limit) as Page<Notification>);
-  for (const [queryKey, current] of queryClient.getQueriesData({ queryKey: ["notifications"] })) {
-    if (!Array.isArray(queryKey)) continue;
-    if (pinChangeNeedsRefetch(current, incoming)) {
+  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["notifications"] })) {
+    const { queryKey, state: { data: current } } = query;
+    const location = locateNotification(current, incoming);
+    if (location.refetch) {
       void queryClient.invalidateQueries({ queryKey, exact: true });
       continue;
     }
     const unreadOnly = queryKey[1] === "unread" || queryKey[2] === "unread";
     const limit = typeof queryKey[3] === "number" ? queryKey[3] : 50;
-    queryClient.setQueryData(queryKey, updateNotificationCache(current, incoming, unreadOnly, true, limit));
+    const next = patchNotification(current, incoming, unreadOnly, true, limit, location);
+    if (next !== current || query.state.isInvalidated || query.state.status === "error") {
+      queryClient.setQueryData(queryKey, next);
+    }
   }
   // A truncated unread page cannot tell how many unseen rows remain after a read.
   const unread = queryClient.getQueryData<Page<Notification>>(["notifications", "unread"]);

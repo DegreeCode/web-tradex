@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
+import { configureMarketLists } from "@/lib/market/query-data";
 import { ApiError } from "@/lib/api";
 import { AuthProvider } from "@/components/auth-provider";
 import { Toaster } from "@/components/ui/sonner";
@@ -29,6 +30,7 @@ function createQueryClient() {
   // WS owns this cache without a query observer. Keep it for the client lifetime:
   // unchanged tickers may receive no updates for longer than the default 5m GC.
   client.setQueryDefaults(["ticker-cache"], { gcTime: Infinity });
+  configureMarketLists(client);
   return client;
 }
 

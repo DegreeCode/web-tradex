@@ -16,7 +16,8 @@ import {
 } from "@/components/primitives";
 import { PnLPanel } from "@/components/pnl-panel";
 import { Segmented } from "@/components/segmented";
-import { accountLabel } from "@/lib/accounts";
+import { useAccountLabels } from "@/components/account-labels";
+import { useHeldInstruments } from "@/components/held-instruments";
 import { buildHolding } from "@/lib/holdings";
 import { errorMessage } from "@/lib/api";
 import {
@@ -39,10 +40,8 @@ import type { NavRange } from "@/lib/types";
 export default function PortfolioPage() {
   const { accounts, portfolios, isLoading, error: portfolioError, refetch: refetchPortfolios } = useAllPortfolios();
   const instrumentsQuery = useInstruments();
-  const accountName = (accountId: string) => {
-    const account = accounts.find((row) => row.account_id === accountId);
-    return account ? accountLabel(account, accounts) : `계좌 ${shortId(accountId)}`;
-  };
+  const labels = useAccountLabels(accounts);
+  const accountName = (id: string) => labels.get(id) ?? `계좌 ${shortId(id)}`;
   const navQuery = useNav();
   const [accountFilter, setAccountFilter] = useState<string>("ALL");
   const [range, setRange] = useState<NavRange>("1mo");
@@ -52,20 +51,14 @@ export default function PortfolioPage() {
     range,
   );
 
-  const instrumentMap = useMemo(
-    () =>
-      new Map(
-        (instrumentsQuery.data ?? []).map((instrument) => [instrument.symbol, instrument]),
-      ),
-    [instrumentsQuery.data],
-  );
+  const instrumentMap = useHeldInstruments(portfolios, instrumentsQuery.data);
 
   const nav = navQuery.data;
   const lockedCredit = nav
     ? toNumber(nav.locked_credit)
     : portfolios.reduce((sum, portfolio) => sum + toNumber(portfolio.locked_credit), 0);
 
-  const allHoldings = useMemo(() => {
+  const { allHoldings, stockValue, costBasis, pricesReady } = useMemo(() => {
     const rows = portfolios.flatMap((portfolio) =>
       portfolio.positions.map((position) => ({
         ...buildHolding(position, instrumentMap),
@@ -73,21 +66,24 @@ export default function PortfolioPage() {
       })),
     );
     rows.sort((a, b) => (b.value ?? -1) - (a.value ?? -1));
-    return rows;
+    let stockValue = 0;
+    let costBasis = 0;
+    let pricesReady = true;
+    for (const holding of rows) {
+      stockValue += holding.value ?? 0;
+      costBasis += toNumber(holding.position.cost_basis);
+      if (holding.value === null) pricesReady = false;
+    }
+    return { allHoldings: rows, stockValue, costBasis, pricesReady };
   }, [portfolios, instrumentMap]);
-  const holdings = accountFilter === "ALL"
+  const holdings = useMemo(() => accountFilter === "ALL"
     ? allHoldings
-    : allHoldings.filter((holding) => holding.accountId === accountFilter);
+    : allHoldings.filter((holding) => holding.accountId === accountFilter), [allHoldings, accountFilter]);
 
-  const stockValue = allHoldings.reduce((sum, holding) => sum + (holding.value ?? 0), 0);
-  const costBasis = allHoldings.reduce(
-    (sum, holding) => sum + toNumber(holding.position.cost_basis),
-    0,
-  );
   const unrealized = stockValue - costBasis;
   const unrealizedPct = costBasis > 0 ? (unrealized / costBasis) * 100 : null;
   const valuationReady = !isLoading && !portfolioError && !instrumentsQuery.isLoading &&
-    allHoldings.every((holding) => holding.value !== null);
+    pricesReady;
 
   const historyQuery = accountFilter === "ALL" ? navHistory : accountHistory;
   const navSeries = useMemo(
@@ -233,7 +229,7 @@ export default function PortfolioPage() {
             { value: "ALL", label: "전체 계좌" },
             ...accounts.map((account) => ({
               value: account.account_id,
-              label: accountLabel(account, accounts),
+              label: accountName(account.account_id),
             })),
           ]}
         />

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { runExportScript } from "./run-export-script";
 import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("../scripts/csp.mjs", import.meta.url));
@@ -21,7 +21,7 @@ function fixture(t: test.TestContext, html = "<html><head></head><body></body></
       const env = { ...process.env };
       delete env.NEXT_PUBLIC_API_BASE_URL;
       if (apiBaseUrl !== "MISSING") env.NEXT_PUBLIC_API_BASE_URL = apiBaseUrl;
-      return spawnSync(process.execPath, [script], { cwd, env, encoding: "utf8" });
+      return runExportScript(script, cwd, env);
     },
     read: () => readFileSync(join(cwd, "out/index.html"), "utf8"),
   };

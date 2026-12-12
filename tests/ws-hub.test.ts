@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { ApiError } from "../src/lib/api";
 import { PORT_TIMEOUT_MS, SocketHub, TICKET_TIMEOUT_MS } from "../src/lib/ws-hub";
 import { WS_PROTOCOL_VERSION, type HubMessage } from "../src/lib/ws-protocol";
+import type { WsFrame } from "../src/lib/types";
+import { foldSnapshot } from "../src/lib/ws-snapshots";
 import { FakePort, FakeTransport, type TabPort } from "./ws-fakes";
 
 function setup(onRetain?: (transport: FakeTransport) => void) {
@@ -296,4 +298,31 @@ test("private messages carry their connection generation and old auth failures a
   assert.deepEqual(holder.take(), []);
   emit(privateSocket());
   assert.ok(holder.take().every(message => "generation" in message && message.generation === 1));
+});
+
+test("late ticker snapshots match ordered folds through duplicate rows, deletion and re-listing", () => {
+  const { publicSocket, tab } = setup();
+  tab().deliver({ op: "subscribe", channel: "tickers" });
+  let expected: WsFrame = {
+    type: "snapshot", stream: "tickers", seq: 1, version: 1,
+    data: [null, { symbol: "B", last_price: "1" }, { symbol: "A" }, { symbol: "B", last_price: "2" }],
+  };
+  const join = () => {
+    const late = tab();
+    late.deliver({ op: "subscribe", channel: "tickers" });
+    assert.deepEqual(framesOf(late.take()), [expected]);
+    late.deliver({ op: "bye" });
+  };
+  publicSocket.emit(expected);
+  join();
+  for (const [i, data] of [
+    [], [{ symbol: "B", deleted: true }, { symbol: "B", last_price: "3" }],
+    { malformed: true }, [{ symbol: "A" }], [null, { symbol: "A", deleted: true }],
+  ].entries()) {
+    const update: WsFrame = { type: "update", stream: "tickers", seq: i + 2, version: i + 2, data };
+    expected = foldSnapshot(expected, update);
+    publicSocket.emit(update);
+    join();
+  }
+  assert.deepEqual(expected.data, [{ symbol: "B", last_price: "3" }]);
 });

@@ -4,7 +4,9 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { applySymbolTradeFrame, fetchSymbolTrades } from "../src/lib/hooks/trades";
 import { candleRuntime, retainCandleRuntime } from "../src/lib/candle-cache";
 import type { CandlePage } from "../src/lib/candle-data";
-import type { PublicTrade } from "../src/lib/types";
+import type { Instrument, PublicTrade } from "../src/lib/types";
+import { applyPolledTickers, applyTickers } from "../src/lib/hooks/tickers";
+import { setSignedIn } from "../src/lib/session-mode";
 import { closeSocket, getSocket } from "../src/lib/ws";
 import { mockSockets } from "./ws-fakes";
 
@@ -18,6 +20,68 @@ const frame = (type: "snapshot" | "update", data: PublicTrade[] | PublicTrade) =
 const key = ["candles", symbol, "1m", 200];
 const empty = (): CandlePage => ({ data: [], syncedThrough: "2026-10-14T15:00:00Z", page: { next_cursor: null, has_more: false } });
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("a polled ticker cannot roll back a recovered stream or publish after cancellation", async (t) => {
+  const client = new QueryClient();
+  const instances = mockSockets(t);
+  t.after(() => { closeSocket("public"); setSignedIn(false); client.clear(); });
+  setSignedIn(true);
+  const socket = getSocket("public");
+  const row = { symbol, last_price: "1" } as Instrument;
+  const signal = new AbortController().signal;
+  applyPolledTickers(client, [row], signal);
+  assert.deepEqual(client.getQueryData(["ticker-cache"]), [row]);
+  socket.subscribe("tickers");
+  await settle();
+  instances[0].onopen?.();
+  const live = { ...row, last_price: "2" };
+  applyTickers(client, [live], true);
+  applyPolledTickers(client, [row], signal);
+  assert.deepEqual(client.getQueryData(["ticker-cache"]), [live]);
+  socket.unsubscribe("tickers");
+  applyPolledTickers(client, [row], AbortSignal.abort());
+  assert.deepEqual(client.getQueryData(["ticker-cache"]), [live]);
+  applyPolledTickers(client, [row], signal);
+  assert.deepEqual(client.getQueryData(["ticker-cache"]), [row]);
+});
+
+test("a full 50-trade WS snapshot can require candle recovery even with a REST limit of 150", async (t) => {
+  const client = new QueryClient();
+  const release = retainCandleRuntime(symbol);
+  let fetches = 0;
+  const observer = new QueryObserver(client, {
+    queryKey: key, initialData: empty(), staleTime: Infinity,
+    queryFn: async () => { fetches++; return empty(); },
+  });
+  const off = observer.subscribe(() => {});
+  t.after(() => { off(); release(); client.clear(); });
+  const rows = Array.from({ length: 50 }, (_, index) => trade(51 - index));
+  applySymbolTradeFrame(client, symbol, 150, frame("snapshot", rows));
+  await settle();
+  assert.equal(fetches, 1);
+  applySymbolTradeFrame(client, symbol, 150, frame("snapshot", rows));
+  await settle();
+  assert.equal(fetches, 1, "an already reconciled snapshot does not trigger another fetch");
+  assert.equal(client.getQueryData<{ data: PublicTrade[] }>(["symbol-trades", symbol, 150])?.data.length, 50);
+});
+
+test("a live trade masks slower tickers only until the last chart closes", (t) => {
+  const client = new QueryClient();
+  const first = retainCandleRuntime(symbol);
+  const last = retainCandleRuntime(symbol);
+  t.after(() => { first(); last(); client.clear(); });
+  const detail = ["instrument", symbol];
+  const instrument = { symbol, last_price: "1" } as Instrument;
+  client.setQueryData(detail, instrument);
+  applySymbolTradeFrame(client, symbol, 150, frame("snapshot", [trade(1)]));
+  applySymbolTradeFrame(client, symbol, 150, frame("update", trade(2)));
+  first();
+  applyTickers(client, [instrument]);
+  assert.equal(client.getQueryData<Instrument>(detail)?.last_price, "2");
+  last();
+  applyTickers(client, [{ ...instrument, last_price: "3" }]);
+  assert.equal(client.getQueryData<Instrument>(detail)?.last_price, "3");
+});
 
 test("a trade sequence gap requests a snapshot and resumes without reconnecting", async (t) => {
   const client = new QueryClient();

@@ -1,22 +1,19 @@
 "use client";
 
-import { Suspense, useMemo, useState, useSyncExternalStore } from "react";
-import dynamic from "next/dynamic";
+import { Suspense, useMemo, useState } from "react";
+import { createMediaQueryHook } from "@/components/media-query";
+import { MarginCloseAllDialog } from "@/components/margin/margin-close-all-dialog";
 import { useSearchParams } from "next/navigation";
 import { RefreshCw } from "lucide-react";
 import { ErrorBlock, LoadingBlock, PageHeader, Surface } from "@/components/primitives";
-import { accountLabel, defaultAccountId as pickDefaultAccount, singleAccountHeading } from "@/lib/accounts";
+import { useAccountLabels } from "@/components/account-labels";
+import { defaultAccountId as pickDefaultAccount, singleAccountHeading } from "@/lib/accounts";
 import { Segmented } from "@/components/segmented";
 import { addDecimal, fmtCredit } from "@/lib/format";
 import { useAccounts } from "@/lib/hooks/accounts";
 import { MarginCreateForm } from "@/components/margin/margin-create-form";
 import { MarginPositionsList } from "@/components/margin/margin-positions-list";
 import { isActiveMarginPosition, useMarginPositions, type MarginPosition } from "@/lib/margin";
-
-const MarginCloseAllDialog = dynamic(
-  () => import("@/components/margin/margin-close-all-dialog").then((module) => module.MarginCloseAllDialog),
-  { ssr: false },
-);
 
 type MobileTab = "POSITIONS" | "CREATE";
 
@@ -26,6 +23,7 @@ function MarginContent() {
   const paramAccountId = searchParams.get("account_id") ?? undefined;
 
   const accountsQuery = useAccounts();
+  const labels = useAccountLabels(accountsQuery.data);
   const accounts = accountsQuery.data ?? [];
 
   const [selectedAccountId, setSelectedAccountId] = useState<string>(paramAccountId ?? "");
@@ -86,7 +84,7 @@ function MarginContent() {
           <>
             <MarginCloseAllDialog
               accountId={effectiveAccountId}
-              accountName={selectedAccount ? accountLabel(selectedAccount, accounts) : "선택한 계좌"}
+              accountName={labels.get(effectiveAccountId) ?? "선택한 계좌"}
             />
             <button
               type="button"
@@ -117,7 +115,7 @@ function MarginContent() {
                   aria-pressed={effectiveAccountId === account.account_id}
                   className="min-h-9 shrink-0 rounded-lg bg-app-gray-100 px-2.5 text-[13px] font-semibold text-app-gray-500 aria-pressed:bg-app-blue-light aria-pressed:text-app-blue-dark"
                 >
-                  {accountLabel(account, accounts)}
+                  {labels.get(account.account_id)}
                 </button>
               ))}
             </div>
@@ -188,17 +186,10 @@ function MarginContent() {
   );
 }
 
-function subscribeDesktop(onChange: () => void) {
-  const query = window.matchMedia("(min-width: 1024px)");
-  query.addEventListener("change", onChange);
-  return () => query.removeEventListener("change", onChange);
-}
-
-const isDesktop = () => window.matchMedia("(min-width: 1024px)").matches;
-const serverDesktop = () => false;
+const useIsDesktop = createMediaQueryHook("(min-width: 1024px)", false);
 
 function MarginCreateFormGate(props: React.ComponentProps<typeof MarginCreateForm> & { mobileVisible: boolean }) {
-  const desktop = useSyncExternalStore(subscribeDesktop, isDesktop, serverDesktop);
+  const desktop = useIsDesktop();
   const active = props.mobileVisible || desktop;
   const [shown, setShown] = useState(active);
   if (active && !shown) setShown(true);

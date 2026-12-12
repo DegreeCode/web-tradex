@@ -154,3 +154,24 @@ test("read-all clears overflow recovery as well as unread rows", () => {
   assert.equal(notificationCacheNeedsRefresh(result), false);
   client.clear();
 });
+
+test("editing the fifth page retains the others and an identical private replay is silent", () => {
+  const client = new QueryClient();
+  const key = ["notifications", "list", "all", 30];
+  const before = infinite(...Array.from({ length: 7 }, (_, index) => page([notification(7 - index)], index < 6)));
+  client.setQueryData(key, before);
+  const edited = { ...before.pages[4].data[0], version: 2, title: "Edited" };
+  updateNotificationCaches(client, edited);
+  const after = client.getQueryData<typeof before>(key)!;
+  for (const [index, p] of after.pages.entries()) {
+    if (index === 4) assert.equal(p.data[0].title, edited.title);
+    else assert.equal(p, before.pages[index]);
+  }
+  let updates = 0;
+  const unsubscribe = client.getQueryCache().subscribe(event => { if (event.type === "updated") updates++; });
+  updateNotificationCaches(client, { ...edited });
+  assert.equal(updates, 0);
+  assert.equal(client.getQueryData(key), after);
+  unsubscribe();
+  client.clear();
+});

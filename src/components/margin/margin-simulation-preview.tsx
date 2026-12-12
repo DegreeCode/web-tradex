@@ -1,21 +1,8 @@
 "use client";
 
 import { fmtCredit, fmtPercentFromPPM, fmtPrice, fmtQuantity, fmtSigned } from "@/lib/format";
-import {
-  marginErrorMessage,
-  marginMaxCollateral,
-  marginPartialFillText,
-  useMarginSimulation,
-} from "@/lib/margin";
-
-function ResultRow({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex items-start justify-between gap-3">
-      <span className="shrink-0 text-[13px] text-app-gray-500">{label}</span>
-      <span className="numeric min-w-0 break-all text-right text-[13px] font-semibold text-app-gray-900">{value}</span>
-    </div>
-  );
-}
+import { marginErrorMessage, marginMaxCollateral, marginPartialFillText, useMarginSimulation } from "@/lib/margin";
+import { TradingResultRow as ResultRow } from "@/components/trading-result-row";
 
 /** Explicit read-only preview for margin entry, reduction, and closure. */
 export function MarginSimulationPreview({

@@ -23,8 +23,9 @@ import {
 import { useSignedIn } from "../session-mode";
 import type { Instrument, Page, PublicTrade, Ticker, WsFrame } from "../types";
 import { getSocket } from "../ws";
+import { TRADE_SNAPSHOT_SIZE } from "../ws-snapshots";
 import { useSocketStatus, useChannelFrames } from "./socket";
-import { applyTickers, GUEST_TICKER_POLL_MS } from "./tickers";
+import { applyPolledTickers, GUEST_TICKER_POLL_MS } from "./tickers";
 
 export async function fetchSymbolTrades(
   queryClient: QueryClient, symbol: string, limit: number, signal?: AbortSignal,
@@ -105,7 +106,7 @@ export function usePolledSymbolTicker(symbol: string | undefined) {
     queryKey: ["ticker", symbol],
     queryFn: async ({ signal }) => {
       const row = await apiData<Ticker>(`/api/v1/market/tickers/${encodeURIComponent(symbol ?? "")}`, { signal });
-      applyTickers(queryClient, [row]);
+      applyPolledTickers(queryClient, [row], signal);
       return row;
     },
     enabled: Boolean(symbol) && polling,
@@ -160,7 +161,7 @@ function awaitSnapshot(queryClient: QueryClient, symbol: string, runtime: Candle
 }
 
 function applySymbolTradeSnapshot(
-  queryClient: QueryClient, symbol: string, limit: number, snapshot: PublicTrade[], runtime: CandleTradeRuntime,
+  queryClient: QueryClient, symbol: string, snapshotLimit: number, snapshot: PublicTrade[], runtime: CandleTradeRuntime,
 ): void {
   const trades = snapshot.filter((trade) => Number.isSafeInteger(trade.sequence));
   const sequences = trades.map((trade) => trade.sequence);
@@ -170,7 +171,7 @@ function applySymbolTradeSnapshot(
   // history through outages so that neither path adds the same volume twice.
   const unseen = trades.filter((trade) => !runtime.seenSequences.has(trade.sequence));
   runtime.snapshotReady = false;
-  reconcileCandleTradeSnapshot(queryClient, symbol, unseen, limit, runtime);
+  reconcileCandleTradeSnapshot(queryClient, symbol, unseen, snapshotLimit, runtime);
   for (const trade of trades) rememberTradeSequence(runtime, trade.sequence);
   runtime.snapshotReady = true;
   runtime.awaitingSnapshotRecovery = false;
@@ -183,7 +184,8 @@ export function applySymbolTradeFrame(
   const runtime = candleRuntime(symbol);
   if (frame.type === "snapshot" && Array.isArray(frame.data)) {
     const snapshot = frame.data as PublicTrade[];
-    applySymbolTradeSnapshot(queryClient, symbol, limit, snapshot, runtime);
+    // Core and the worker cap WS snapshots independently of the REST page size.
+    applySymbolTradeSnapshot(queryClient, symbol, TRADE_SNAPSHOT_SIZE, snapshot, runtime);
     replaceSymbolTrades(queryClient, symbol, limit, snapshot);
     return;
   }

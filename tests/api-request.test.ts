@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  apiData, apiPage, ApiError, clearIdempotencyKeys, configureStepUp, errorMessage, postIdempotentData,
+  advanceSessionGeneration, apiData, apiPage, ApiError, clearIdempotencyKeys, configureStepUp, errorMessage, postIdempotentData,
 } from "../src/lib/api";
 
 test("a longer request timeout survives the default cutoff and still aborts at its deadline", async (t) => {
@@ -226,4 +226,51 @@ test("a declined step-up keeps the refusal, and step-up requests never recurse",
   );
   assert.equal(stepUps, 1);
   assert.equal(errorMessage(new ApiError(403, "STEP_UP_REQUIRED", "x")), "보안을 위해 패스키로 다시 인증해주세요");
+});
+
+test("an idempotent step-up sends the same encoded bytes and reads the current CSRF cookie", async (t) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const browser = { cookie: "tradex_csrf=first" };
+  Object.defineProperty(globalThis, "document", { configurable: true, value: browser });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "document", previous);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+  t.after(clearIdempotencyKeys);
+  t.after(configureStepUp(async () => { browser.cookie = "tradex_csrf=second"; }));
+  const bodies: unknown[] = [];
+  const tokens: string[] = [];
+  const keys: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
+    const headers = options.headers as Record<string, string>;
+    bodies.push(options.body);
+    tokens.push(headers["X-CSRF-Token"]);
+    keys.push(headers["Idempotency-Key"]);
+    return bodies.length === 1 ? stepUpRequired() : Response.json({ data: true });
+  });
+  let encodes = 0;
+  await postIdempotentData("/api/v1/orders", { toJSON: () => ({ b: ++encodes, a: null }) });
+  assert.equal(encodes, 1);
+  assert.deepEqual(bodies, ['{"b":1,"a":null}', '{"b":1,"a":null}']);
+  assert.deepEqual(tokens, ["first", "second"]);
+  assert.ok(keys[0]);
+  assert.equal(keys[0], keys[1]);
+});
+
+test("idempotent requests distinguish JSON null from an omitted body", async (t) => {
+  const wire: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
+    wire.push([options.body, (options.headers as Record<string, string>)["Content-Type"]]);
+    return Response.json({ data: true });
+  });
+  await Promise.all([undefined, null].map(body => postIdempotentData("/api/v1/example", body)));
+  assert.deepEqual(wire, [[undefined, undefined], ["null", "application/json"]]);
+});
+
+test("a session change during step-up releases the caller without replaying the old mutation", async (t) => {
+  t.after(clearIdempotencyKeys);
+  t.after(configureStepUp(async () => { advanceSessionGeneration(); }));
+  const fetch = t.mock.method(globalThis, "fetch", async () => stepUpRequired());
+  await assert.rejects(postIdempotentData("/api/v1/orders", {}), { code: "STEP_UP_REQUIRED" });
+  assert.equal(fetch.mock.callCount(), 1);
 });

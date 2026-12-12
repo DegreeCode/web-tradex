@@ -8,7 +8,8 @@ import { EmptyState, ErrorBlock, LoadMoreButton, PageHeader, SkeletonRows } from
 import { Segmented } from "@/components/segmented";
 import { errorMessage } from "@/lib/api";
 import { useInstruments, useTickerOrder } from "@/lib/hooks/market";
-import type { Instrument, TickerSort } from "@/lib/types";
+import { createMarketIndex } from "./search-index";
+import type { TickerSort } from "@/lib/types";
 
 const SORT_OPTIONS: { value: TickerSort; label: string }[] = [
   { value: "recent", label: "최근 상장" },
@@ -32,34 +33,28 @@ export default function MarketPage() {
   const tickerOrderQuery = useTickerOrder(sort);
 
   const instruments = useMemo(() => instrumentsQuery.data ?? [], [instrumentsQuery.data]);
-  const instrumentsBySymbol = useMemo(
-    () => new Map(instruments.map((instrument) => [instrument.symbol, instrument])),
-    [instruments],
-  );
+  const [selectIndex] = useState(createMarketIndex);
+  const index = useMemo(() => selectIndex(instruments), [selectIndex, instruments]);
+  const ranked = useMemo(() => new Set(tickerOrderQuery.data), [tickerOrderQuery.data]);
+  const ordered = useMemo(() => {
+    const slots: number[] = [];
+    for (const symbol of ranked) {
+      const slot = index.positions.get(symbol);
+      if (slot !== undefined) slots.push(slot);
+    }
+    index.rows.forEach((row, slot) => {
+      if (!ranked.has(row.symbol)) slots.push(slot);
+    });
+    return slots;
+  }, [index, ranked]);
+  const filtered = useMemo(() => {
+    const term = deferredQuery.trim().toLowerCase();
+    return term ? ordered.filter(slot => index.rows[slot].terms.some(text => text.includes(term))) : ordered;
+  }, [deferredQuery, ordered, index]);
 
   const revealKey = `${sort}:${deferredQuery}`;
   const visibleCount = revealState.key === revealKey ? revealState.count : INITIAL_VISIBLE;
-
-  const filtered = useMemo(() => {
-    const keyword = deferredQuery.trim().toLowerCase();
-    const orderedSymbols = tickerOrderQuery.data ?? [];
-    const rankedSymbols = new Set(orderedSymbols);
-    const ordered = orderedSymbols
-      .map((symbol) => instrumentsBySymbol.get(symbol))
-      .filter((instrument): instrument is Instrument => Boolean(instrument));
-    const unranked = instruments.filter((instrument) => !rankedSymbols.has(instrument.symbol));
-    const source = ordered.length > 0 ? [...ordered, ...unranked] : instruments;
-    return source.filter((instrument) => {
-      if (!keyword) return true;
-      return (
-        instrument.name.toLowerCase().includes(keyword) ||
-        instrument.symbol.toLowerCase().includes(keyword) ||
-        instrument.tags.some((tag) => tag.toLowerCase().includes(keyword))
-      );
-    });
-  }, [instruments, instrumentsBySymbol, deferredQuery, tickerOrderQuery.data]);
-
-  const visible = filtered.slice(0, Math.min(visibleCount, MAX_VISIBLE));
+  const visible = filtered.slice(0, Math.min(visibleCount, MAX_VISIBLE)).map(slot => instruments[slot]);
   const canShowMore = visibleCount < Math.min(filtered.length, MAX_VISIBLE);
 
   function handleShowMore() {
@@ -71,7 +66,7 @@ export default function MarketPage() {
     }
   }
 
-  const tradingCount = instruments.filter((instrument) => instrument.state === "TRADING").length;
+  const { tradingCount } = index;
 
   return (
     <div className="space-y-4">

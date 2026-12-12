@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { updateCandleSeries } from "../src/components/chart/series-updates";
 import { buildTradeChartData } from "../src/lib/chart-trades";
 import { buildCandleChartData, candleLinePoint, candleVolumePoint, canIncrementallyUpdate, findChartPoint } from "../src/lib/chart-updates";
 import type { Candle, PublicTrade } from "../src/lib/types";
@@ -98,4 +99,50 @@ test("candle conversion preserves values, precision, ordering and duplicate hand
   assert.equal(result.data[0].volumeValue, 2.5);
   assert.equal(result.data[0].tradeCount, 1);
   assert.deepEqual(buildCandleChartData([]), { data: [], pricePrecision: 0 });
+});
+
+test("candle and line charts update only affected bars and reset both panes after a backfill", () => {
+  const older = candle("2026-10-14T00:00:00Z");
+  const newer = candle("2026-10-14T00:01:00Z");
+  const first = buildCandleChartData([newer, older]).data;
+  const next = buildCandleChartData([
+    candle("2026-10-14T00:02:00Z"),
+    { ...newer, volume_shares: "4" },
+    { ...older, open: "11", high: "11" }, // color and OHLC change, the closing price stays the same
+  ]).data;
+  const record = () => {
+    const calls: unknown[] = [];
+    return {
+      calls,
+      setData: (data: unknown[]) => calls.push(["reset", data.length]),
+      update: (bar: unknown, historical?: boolean) => calls.push([bar, historical]),
+    };
+  };
+  for (const seriesType of ["Area", "Candlestick"] as const) {
+    const prices = record();
+    const series = seriesType === "Area"
+      ? { ...prices, seriesType: () => "Area" as const }
+      : { ...prices, seriesType: () => "Candlestick" as const };
+    const volume = record();
+    updateCandleSeries(series, volume, first, next);
+    const [a, b, c] = next.map(point => point.time);
+    assert.deepEqual(prices.calls, seriesType === "Area" ? [
+      [{ time: c, value: 10.1 }, false],
+    ] : [
+      [{ time: a, open: 11, high: 11, low: 9, close: 10.1 }, true],
+      [{ time: c, open: 10, high: 10.1, low: 9, close: 10.1 }, false],
+    ]);
+    assert.deepEqual(volume.calls, [
+      [{ time: a, value: 2.5, color: "#3182f699" }, true],
+      [{ time: b, value: 4, color: "#f0445299" }, false],
+      [{ time: c, value: 2.5, color: "#f0445299" }, false],
+    ]);
+    prices.calls.length = volume.calls.length = 0;
+    updateCandleSeries(series, volume, next, [...next]);
+    assert.deepEqual(prices.calls, []);
+    assert.deepEqual(volume.calls, []);
+    updateCandleSeries(series, volume, next.slice(1), next);
+    assert.deepEqual(prices.calls, [["reset", 3]]);
+    assert.deepEqual(volume.calls, [["reset", 3]]);
+  }
 });

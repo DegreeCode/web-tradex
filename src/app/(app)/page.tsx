@@ -17,13 +17,15 @@ import {
   Surface,
 } from "@/components/primitives";
 import { Segmented } from "@/components/segmented";
-import { accountLabel } from "@/lib/accounts";
+import { useAccountLabels } from "@/components/account-labels";
+import { useHeldInstruments } from "@/components/held-instruments";
+import { insertTopRow } from "./top-rows";
 import { errorMessage } from "@/lib/api";
 import { changePercent, fmtCredit, fmtDateTime, fmtDecimal, fmtSigned, shortId, toNumber } from "@/lib/format";
 import { useAllPortfolios, useNav, useNavHistory } from "@/lib/hooks/accounts";
 import { useInstruments, useMarketState } from "@/lib/hooks/market";
 import { buildHolding, type HoldingView } from "@/lib/holdings";
-import type { Account, NavRange } from "@/lib/types";
+import type { Instrument, NavRange } from "@/lib/types";
 
 const QUICK_ACTIONS = [
   { href: "/transfers", label: "송금", icon: Send },
@@ -32,9 +34,12 @@ const QUICK_ACTIONS = [
   { href: "/listings/new", label: "상장", icon: PlusCircle },
 ];
 
-function accountName(accountId: string, accounts: Account[]): string {
-  const account = accounts.find((row) => row.account_id === accountId);
-  return account ? accountLabel(account, accounts) : "계좌";
+function marketValue(instrument: Instrument) {
+  return toNumber(instrument.market_value);
+}
+
+function holdingValue(holding: HoldingView) {
+  return holding.value ?? -1;
 }
 
 export default function HomePage() {
@@ -47,25 +52,24 @@ export default function HomePage() {
   const navHistory = useNavHistory(range);
 
   const instruments = useMemo(() => instrumentsQuery.data ?? [], [instrumentsQuery.data]);
-  const instrumentMap = useMemo(
-    () => new Map(instruments.map((instrument) => [instrument.symbol, instrument])),
-    [instruments],
-  );
+  const instrumentMap = useHeldInstruments(portfolios, instruments);
+  const accountLabels = useAccountLabels(accounts);
 
   const { stockValue, costBasis, holdings, pricesReady } = useMemo(() => {
     let stockValue = 0;
     let costBasis = 0;
+    let pricesReady = true;
     const holdings: (HoldingView & { accountId: string })[] = [];
     for (const portfolio of portfolios) {
       for (const position of portfolio.positions) {
         const holding = buildHolding(position, instrumentMap);
         stockValue += holding.value ?? 0;
         costBasis += toNumber(position.cost_basis);
-        holdings.push({ ...holding, accountId: portfolio.account_id });
+        if (holding.value === null) pricesReady = false;
+        insertTopRow(holdings, { ...holding, accountId: portfolio.account_id }, 3, holdingValue);
       }
     }
-    holdings.sort((a, b) => (b.value ?? -1) - (a.value ?? -1));
-    return { stockValue, costBasis, holdings, pricesReady: holdings.every((holding) => holding.value !== null) };
+    return { stockValue, costBasis, holdings, pricesReady };
   }, [portfolios, instrumentMap]);
 
   const nav = navQuery.data;
@@ -95,12 +99,11 @@ export default function HomePage() {
       : null;
 
   const halted = marketState.data?.state === "GLOBAL_HALTED";
-  const popular = useMemo(
-    () => [...instruments]
-      .sort((a, b) => toNumber(b.market_value) - toNumber(a.market_value))
-      .slice(0, 5),
-    [instruments],
-  );
+  const popular = useMemo(() => {
+    const top: Instrument[] = [];
+    for (const instrument of instruments) insertTopRow(top, instrument, 5, marketValue);
+    return top;
+  }, [instruments]);
 
   return (
     <div className="space-y-6 xl:grid xl:grid-cols-12 xl:gap-5 xl:space-y-0">
@@ -212,7 +215,7 @@ export default function HomePage() {
             {nav.accounts.map((account) => (
               <div key={account.account_id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2">
                 <span className="min-w-0 text-[14px] text-app-gray-700">
-                  {accountName(account.account_id, accounts)}
+                  {accountLabels.get(account.account_id) ?? "계좌"}
                   <span className="numeric ml-1.5 text-[12px] text-app-gray-400">{shortId(account.account_id)}</span>
                 </span>
                 <span className="numeric min-w-0 break-all text-right text-[14px] font-semibold text-app-gray-900">
@@ -258,7 +261,7 @@ export default function HomePage() {
           />
         ) : (
           <div className="divide-y divide-app-gray-100 overflow-hidden rounded-2xl bg-card shadow-card">
-            {holdings.slice(0, 3).map((holding) => (
+            {holdings.map((holding) => (
               <HoldingRow key={`${holding.accountId}:${holding.position.symbol}`} holding={holding} />
             ))}
           </div>

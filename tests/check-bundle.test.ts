@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { runExportScript } from "./run-export-script";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
@@ -23,7 +23,7 @@ function fixture(t: test.TestContext) {
   for (const [, route] of budgets) write(route, "<html><head></head><body></body></html>");
   return {
     cwd, write,
-    run: () => spawnSync(process.execPath, [script], { cwd, encoding: "utf8" }),
+    run: () => runExportScript(script, cwd),
   };
 }
 
@@ -100,9 +100,8 @@ test("CSP meta insertion leaves bundle measurements unchanged", (t) => {
   f.write("index.html", '<html><head><script src="/_next/static/app.js"></script></head><body><script>self.__next_f.push([0])</script></body></html>');
   const before = f.run();
   assert.equal(before.status, 0, before.stderr);
-  const result = spawnSync(process.execPath, [csp], {
-    cwd: f.cwd, encoding: "utf8",
-    env: { ...process.env, NEXT_PUBLIC_API_BASE_URL: "https://api.example.invalid" },
+  const result = runExportScript(csp, f.cwd, {
+    ...process.env, NEXT_PUBLIC_API_BASE_URL: "https://api.example.invalid",
   });
   assert.equal(result.status, 0, result.stderr);
   const after = f.run();

@@ -4,13 +4,12 @@
  * rules can be tested on their own.
  */
 import {
-  eventKeyFromTitle,
   isOcoPeerExecutedReason,
-  parseNotificationBody,
   notificationEventConfig,
   presentNotification,
   type NotificationTone,
 } from "./notifications";
+import { notificationFacts } from "./notifications/body";
 import { symbolHref } from "./routes";
 import type { Notification } from "./types";
 
@@ -113,10 +112,10 @@ export function clearSelfActions(): void {
 }
 
 function eventOf(notification: Notification): { eventKey?: string; symbol?: string; reason?: string } {
-  const parsed = parseNotificationBody(notification.body);
+  const { parsed, titleEventKey } = notificationFacts(notification);
   const eventKey = notificationEventConfig(parsed.eventKey)
     ? parsed.eventKey
-    : eventKeyFromTitle(notification.title);
+    : titleEventKey;
   return { eventKey, symbol: parsed.symbol, reason: parsed.reason };
 }
 

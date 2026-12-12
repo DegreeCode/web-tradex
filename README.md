@@ -171,6 +171,7 @@ WS 연결 중 중복 폴링을 멈추고, 연결 종료나 sequence gap에서 RE
 private 핸드셰이크의 `AUTH_FAILED`는 일시 오류로 새 티켓으로 백오프 재시도하고, 서버가 post-auth
 ping에 응답하거나 update를 보낸 뒤에만 스트림을 open으로 봅니다. 세션 만료 판정은 REST 티켓 발급
 401 또는 `SESSION_INVALID`에서만 합니다.
+소켓이 복구된 다음 도착한 이전 폴링 응답은 버립니다. 체결 복구는 WS 스냅샷 50건과 REST 페이지 150건을 구분하고, 커서가 반복되면 불완전한 결과를 확정하지 않습니다.
 종목 기본정보는 `symbols/changes`와 `symbols/batch`로 별도 동기화합니다.
 
 같은 심볼이 재상장되면 새 상장 시각 이전의 공시 캐시를 제거하고, 공시 페이지 커서를 초기화해
@@ -243,19 +244,16 @@ npm run check:bundle # 22개 내보낸 경로의 스크립트 용량 예산 검�
 
 ## 의존성 메모
 
-모듈별 점검 기록은 커밋하지 않고 로컬에만 유지합니다.
+모듈별 점검 기록은 로컬에서만 관리합니다.
 
-- Next.js·eslint-config-next는 16.4.3, TanStack React Query는 5.104.5, lucide-react는 1.61.0을 사용합니다.
+- Next.js·eslint-config-next는 16.5.1, TanStack React Query는 5.108.7, lucide-react는 1.90.0을 사용합니다.
 - ESLint는 9를 유지합니다. `eslint-plugin-react`(eslint-config-next 포함)의 peer 범위가 ESLint 9까지입니다.
 - TypeScript는 6.0을 유지하고 컴파일 target은 ES2022입니다. `typescript-eslint`의 지원 범위가 `<6.1.0`입니다.
 - Next.js는 보안 릴리스 대응을 위해 정확한 버전으로 고정합니다.
 - `@types/node`는 개발 환경의 Node 24 LTS와 맞춥니다.
 - shadcn으로 생성한 UI 컴포넌트는 소스에서 관리합니다. 생성 CLI를 설치 의존성으로
   유지하지 않으며, 실제 사용하는 Base UI 상태 스타일은 `globals.css`에 정의합니다.
-- 로컬 정적 서버 `serve`가 고정한 `compression`은 메모리 누수 수정판인 1.8.2 이상으로
-  override합니다. 상위 패키지에서 수정판을 사용하면 override를 제거할 수 있습니다.
-- 2026-10-25 검사 기준 `npm audit`(개발 의존성 포함)은 취약점 0건입니다. `serve`가 쓰는
-  `fast-uri`는 URI 해석 취약점 수정판(3.1.9 이상)으로 잠금 파일에서 갱신했습니다.
+- 로컬 정적 서버 `serve` 14.2.8이 `compression` 1.8.2를 직접 사용하므로 별도 override가 필요 없습니다.
 
 ## 라이선스
 

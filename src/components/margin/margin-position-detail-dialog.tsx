@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { Copy, Plus, RefreshCw, XCircle } from "lucide-react";
 import {
   Dialog,
@@ -19,14 +19,17 @@ import { ErrorBlock, LoadingBlock } from "@/components/primitives";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useAccounts } from "@/lib/hooks/accounts";
 import { ScopeNotice, useSessionAccess } from "@/components/session-access";
-import { MarginCollateralDialog } from "./margin-collateral-dialog";
-import { MarginReductionDialog } from "./margin-reduction-dialog";
-import { MarginClosureDialog } from "./margin-closure-dialog";
 import { MarginExitOrders } from "./margin-exit-orders";
 import { MarginRiskBadge, MarginSideBadge, MarginStatusChip } from "./margin-status-chip";
 import { MarginReturn } from "./margin-return";
 import { marginRiskLevel, useMarginPosition, type MarginPosition } from "@/lib/margin";
 import { useExchangeInfo } from "@/lib/exchange-info";
+
+import { preloadable } from "../preloadable";
+
+const collateralDialog = preloadable(() => import("./margin-collateral-dialog").then(module => module.MarginCollateralDialog));
+const reductionDialog = preloadable(() => import("./margin-reduction-dialog").then(module => module.MarginReductionDialog));
+const closureDialog = preloadable(() => import("./margin-closure-dialog").then(module => module.MarginClosureDialog));
 
 export function MarginPositionDetailDialog({
   positionId,
@@ -53,6 +56,14 @@ export function MarginPositionDetailDialog({
   const [collateralOpen, setCollateralOpen] = useState(false);
   const [reductionOpen, setReductionOpen] = useState(false);
   const [closureOpen, setClosureOpen] = useState(false);
+
+  const canPrepareActions = open && marginAccess.allowed && (!position || position.status === "OPEN");
+  useEffect(() => {
+    if (!canPrepareActions) return;
+    collateralDialog.preload();
+    reductionDialog.preload();
+    closureDialog.preload();
+  }, [canPrepareActions]);
 
   if (!position) return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -301,33 +312,35 @@ export function MarginPositionDetailDialog({
         </DialogContent>
       </Dialog>
 
-      {collateralOpen ? (
-        <MarginCollateralDialog
-          key={position.position_id}
-          position={position}
-          open
-          onOpenChange={setCollateralOpen}
-          availableCredit={effectiveCredit}
-        />
-      ) : null}
+      <Suspense fallback={null}>
+        {collateralOpen ? (
+          <collateralDialog.Component
+            key={position.position_id}
+            position={position}
+            open
+            onOpenChange={setCollateralOpen}
+            availableCredit={effectiveCredit}
+          />
+        ) : null}
 
-      {reductionOpen ? (
-        <MarginReductionDialog
-          key={position.position_id}
-          position={position}
-          open
-          onOpenChange={setReductionOpen}
-        />
-      ) : null}
+        {reductionOpen ? (
+          <reductionDialog.Component
+            key={position.position_id}
+            position={position}
+            open
+            onOpenChange={setReductionOpen}
+          />
+        ) : null}
 
-      {closureOpen ? (
-        <MarginClosureDialog
-          key={position.position_id}
-          position={position}
-          open
-          onOpenChange={setClosureOpen}
-        />
-      ) : null}
+        {closureOpen ? (
+          <closureDialog.Component
+            key={position.position_id}
+            position={position}
+            open
+            onOpenChange={setClosureOpen}
+          />
+        ) : null}
+      </Suspense>
     </>
   );
 }

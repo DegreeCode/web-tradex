@@ -1,6 +1,6 @@
 import type { CandleInterval } from "./types";
 
-const CANDLE_INTERVALS: readonly CandleInterval[] = [
+export const CANDLE_INTERVALS: readonly CandleInterval[] = [
   "1s", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1M", "1y",
 ];
 

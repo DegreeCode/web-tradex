@@ -1,12 +1,13 @@
 "use client";
 
-import { useState, useSyncExternalStore } from "react";
+import { useState } from "react";
+import { createMediaQueryHook } from "./media-query";
 import Link from "next/link";
 import { ArrowUpRight } from "lucide-react";
-
 import { useAuth } from "@/components/auth-provider";
-import { GuestOrderBar, GuestOrderPrompt } from "@/components/guest";
-import { OrderForm, type OrderAccountState } from "@/components/order-form";
+import { GuestQuoteBar, GuestOrderPrompt } from "@/components/guest";
+import { projectOrderInputs, type OrderInputs } from "./order/use-order-form";
+import { OrderFields, type OrderAccountState } from "@/components/order-form";
 import { MarginCapacityChips } from "@/components/margin/margin-capacity";
 import { useMarginCapacity } from "@/lib/hooks/margin-capacity";
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer";
@@ -15,21 +16,7 @@ import { shouldShowMarginCapacityRow } from "@/lib/margin-capacity";
 import type { Instrument } from "@/lib/types";
 
 // Matches Tailwind's `lg` breakpoint, where the form sits in the side column.
-const DESKTOP_QUERY = "(min-width: 64rem)";
-
-function subscribeToDesktop(onChange: () => void) {
-  const query = window.matchMedia(DESKTOP_QUERY);
-  query.addEventListener("change", onChange);
-  return () => query.removeEventListener("change", onChange);
-}
-
-function useIsDesktop() {
-  return useSyncExternalStore(
-    subscribeToDesktop,
-    () => window.matchMedia(DESKTOP_QUERY).matches,
-    () => true,
-  );
-}
+const useIsDesktop = createMediaQueryHook("(min-width: 64rem)", true);
 
 /**
  * On desktop the order form stays in the side column. On mobile it would sit
@@ -42,6 +29,10 @@ export function ResponsiveOrderForm({
   instrument: Instrument;
   accountState: OrderAccountState;
 }) {
+  return <ResponsiveOrderFields {...projectOrderInputs({ instrument, accountState })} />;
+}
+
+export function ResponsiveOrderFields(inputs: OrderInputs) {
   const isDesktop = useIsDesktop();
   const { status } = useAuth();
   const [open, setOpen] = useState(false);
@@ -51,7 +42,7 @@ export function ResponsiveOrderForm({
 
   // A guest gets a way to sign in instead of the authenticated order form.
   if (status !== "authenticated") {
-    return isDesktop ? <GuestOrderPrompt /> : <GuestOrderBar instrument={instrument} />;
+    return isDesktop ? <GuestOrderPrompt /> : <GuestQuoteBar instrument={inputs} />;
   }
 
   function openOrder(next: "BUY" | "SELL") {
@@ -63,8 +54,8 @@ export function ResponsiveOrderForm({
   if (isDesktop) {
     return (
       <div className="space-y-2">
-        <OrderForm instrument={instrument} accountState={accountState} />
-        <MarginLink symbol={instrument.symbol} />
+        <OrderFields {...inputs} />
+        <MarginLink symbol={inputs.symbol} />
       </div>
     );
   }
@@ -74,8 +65,8 @@ export function ResponsiveOrderForm({
       <div className="fixed inset-x-0 bottom-[calc(61px+env(safe-area-inset-bottom))] z-20 border-t border-app-gray-200 bg-card/95 px-4 py-2.5 backdrop-blur">
         <div className="mx-auto flex max-w-[1280px] items-center gap-2">
           <div className="min-w-0 flex-1">
-            <p className="truncate text-[11px] font-semibold text-app-gray-500">{instrument.symbol}</p>
-            <p className="numeric truncate text-[15px] font-bold text-app-gray-900">{fmtPrice(instrument.curve_spot_price)}</p>
+            <p className="truncate text-[11px] font-semibold text-app-gray-500">{inputs.symbol}</p>
+            <p className="numeric truncate text-[15px] font-bold text-app-gray-900">{fmtPrice(inputs.curve_spot_price)}</p>
           </div>
           <button
             type="button"
@@ -96,15 +87,14 @@ export function ResponsiveOrderForm({
 
       <Drawer open={open} onOpenChange={setOpen} swipeDirection="down" showSwipeHandle>
         <DrawerContent className="max-h-[90dvh] bg-app-gray-50">
-          <DrawerTitle className="sr-only">{instrument.symbol} 주문</DrawerTitle>
+          <DrawerTitle className="sr-only">{inputs.symbol} 주문</DrawerTitle>
           <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))]">
-            <OrderForm
+            <OrderFields
               key={sessionId}
-              instrument={instrument}
+              {...inputs}
               defaultSide={side}
-              accountState={accountState}
             />
-            <MarginLink symbol={instrument.symbol} className="mt-2" />
+            <MarginLink symbol={inputs.symbol} className="mt-2" />
           </div>
         </DrawerContent>
       </Drawer>

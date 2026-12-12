@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import dynamic from "next/dynamic";
+import { TransferDialog, preloadTransferForm } from "@/components/transfer-dialog";
 import { Send } from "lucide-react";
 import { toast } from "sonner";
 
@@ -21,11 +21,6 @@ import { noteSelfAction } from "@/lib/live-notifications";
 import { fmtCredit, fmtDeadline, fmtQuantity, fmtRelative, shortId } from "@/lib/format";
 import { useTransferAction, useTransferDetails, useTransfers } from "@/lib/hooks/transfers";
 import type { Transfer } from "@/lib/types";
-
-const TransferDialog = dynamic(
-  () => import("@/components/transfer-dialog").then((module) => module.TransferDialog),
-  { ssr: false },
-);
 
 type Tab = "INBOX" | "SENT" | "ALL";
 
@@ -110,7 +105,10 @@ export default function TransfersPage() {
         action={
           <button
             type="button"
-            onClick={() => setSendOpen(true)}
+            onClick={() => {
+              preloadTransferForm();
+              setSendOpen(true);
+            }}
             disabled={!transferAccess.allowed}
             className="flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-app-blue px-4 text-[14px] font-bold text-white hover:bg-app-blue-hover disabled:opacity-40 pressable"
           >

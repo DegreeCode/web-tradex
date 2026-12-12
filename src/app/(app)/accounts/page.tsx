@@ -7,7 +7,7 @@ import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { EmptyState, ErrorBlock, PageHeader, SkeletonRows, Surface } from "@/components/primitives";
 import { ScopeNotice, useSessionAccess } from "@/components/session-access";
-import { accountLabel } from "@/lib/accounts";
+import { useAccountLabels } from "@/components/account-labels";
 import { errorMessage } from "@/lib/api";
 import { copyToClipboard } from "@/lib/clipboard";
 import { fmtCredit, fmtDate } from "@/lib/format";
@@ -15,6 +15,7 @@ import { useAccounts, useCreateAccount, useDeleteAccount } from "@/lib/hooks/acc
 
 export default function AccountsPage() {
   const accountsQuery = useAccounts();
+  const labels = useAccountLabels(accountsQuery.data);
   const createAccount = useCreateAccount();
   const deleteAccount = useDeleteAccount();
   // Opening or closing accounts is account management, kept to passkey sessions.
@@ -85,7 +86,7 @@ export default function AccountsPage() {
             <Surface key={account.account_id} className="min-w-0">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
-                  <h2 className="text-[14px] font-bold text-app-gray-900">{accountLabel(account, accounts)}</h2>
+                  <h2 className="text-[14px] font-bold text-app-gray-900">{labels.get(account.account_id)}</h2>
                   {account.is_primary ? (
                     <span className="rounded-md bg-app-blue-light px-1.5 py-0.5 text-[11px] font-semibold text-app-blue-dark">
                       기본

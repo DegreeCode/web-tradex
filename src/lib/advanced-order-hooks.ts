@@ -22,18 +22,33 @@ import type { PnLFilters } from "./pnl";
 import { pnlQueryOptions } from "./pnl-query";
 import { useSocketStatus } from "./hooks/socket";
 import type { WsStatus } from "./ws";
+import { createOrderInputKey } from "./order-input-key";
 import { createOrderRetry } from "./advanced-order";
 
 export function useOrderRetry<T>(inputs: unknown) {
-  const [retry] = useState(() => createOrderRetry<T>());
-  const inputKey = JSON.stringify(inputs);
-  // Observe every committed edit, including changing inputs away and back.
-  useLayoutEffect(() => retry.sync(inputKey), [retry, inputKey]);
+  const [form] = useState(() => {
+    const retry = createOrderRetry<T>();
+    const keyFor = createOrderInputKey();
+    let submittedKey = "";
+    return {
+      retry,
+      pendingKey: (values: unknown) => retry.has(submittedKey) ? keyFor(values) : null,
+      prepare(values: unknown, build: () => T) {
+        submittedKey = keyFor(values);
+        return retry.prepare(submittedKey, build);
+      },
+    };
+  });
+  const inputKey = form.pendingKey(inputs);
+  // Observe every committed edit while a submission can still be retried.
+  useLayoutEffect(() => {
+    if (inputKey !== null) form.retry.sync(inputKey);
+  }, [form, inputKey]);
   return {
-    hasPayload: retry.has(inputKey),
-    prepare: (build: () => T) => retry.prepare(inputKey, build),
-    success: retry.success,
-    failure: retry.failure,
+    hasPayload: inputKey !== null && form.retry.has(inputKey),
+    prepare: (build: () => T) => form.prepare(inputs, build),
+    success: form.retry.success,
+    failure: form.retry.failure,
   };
 }
 

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { QueryClient, QueryClientProvider, InfiniteQueryObserver, QueryObserver } from "@tanstack/react-query";
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
-import { canonicalSymbol, applySymbolMetadataDelta, applySymbolMetadataCache, applyTradePriceOverlay, updateTradePriceOverlay, lastTradingEventTimestamps, refreshSymbolMetadata } from "../src/lib/market-cache";
+import { composeInstrument, canonicalSymbol, applySymbolMetadataDelta, applySymbolMetadataCache, applyTradePriceOverlay, updateTradePriceOverlay, lastTradingEventTimestamps, refreshSymbolMetadata } from "../src/lib/market-cache";
 import { useCreateAccount, useDeleteAccount } from "../src/lib/hooks/accounts";
 import { useCreateTransfer, useTransferAction, useTransfers } from "../src/lib/hooks/transfers";
 import { useInstrument } from "../src/lib/hooks/market";
@@ -98,20 +98,30 @@ for (const action of ["create account", "delete account", "create transfer", "ac
   });
 }
 
-test("ticker updates preserve unaffected row identities and remove tombstones", () => {
+test("a large ticker frame visits cached details once and applies the last change per symbol", (t) => {
   const client = new QueryClient();
-  const first = { ...symbol, last_price: "1" } as Instrument;
-  const second = { ...first, symbol: "DEF.M" };
-  client.setQueryData(["instruments"], [first, second]);
-  client.setQueryData(["ticker-cache"], [first, second]);
-  const before = client.getQueryData<Instrument[]>(["instruments"])!;
-  applyTickers(client, [{ ...first, last_price: "2" }] as Ticker[]);
-  assert.equal(client.getQueryData<Instrument[]>(["instruments"])![1], before[1]);
+  t.after(() => client.clear());
+  const rows = Array.from({ length: 1000 }, (_, i) => composeInstrument({ ...symbol, symbol: String(i) }));
+  const [first, second] = rows;
+  client.setQueryData(["instruments"], rows);
+  client.setQueryData(["ticker-cache"], rows);
+  client.setQueryData(["instrument", first.symbol], first);
+  client.setQueryData(["instrument", second.symbol], second);
   lastTradingEventTimestamps.set(first.symbol, 100);
-  applyTickers(client, [{ ...first, deleted: true }] as never);
+  const reads = t.mock.method(client, "getQueryState");
+  applyTickers(client, [
+    ...rows, { ...first, deleted: true }, { ...second, deleted: true }, { ...second, last_price: "2" },
+  ], true);
+  assert.ok(reads.mock.callCount() <= 4, "lookup count should follow cached details, not the number of tickers");
   assert.equal(lastTradingEventTimestamps.has(first.symbol), false);
-  assert.deepEqual(client.getQueryData<Instrument[]>(["instruments"])!.map(row => row.symbol), ["DEF.M"]);
-  client.clear();
+  assert.equal(client.getQueryData(["instrument", first.symbol]), undefined);
+  assert.equal(client.getQueryData<Instrument>(["instrument", second.symbol])?.last_price, "2");
+  for (const key of ["ticker-cache", "instruments"]) {
+    const list = client.getQueryData<Ticker[]>([key])!;
+    assert.equal(list.length, rows.length - 1);
+    assert.equal(list[0].last_price, "2");
+    assert.equal(list[1], rows[2]);
+  }
 });
 
 test("transfer outage polling fetches one page with three pages loaded", async (t) => {
@@ -275,4 +285,55 @@ test("undefined fee symbols disable instrument and ticker queries without sendin
   }
   await Promise.resolve();
   assert.equal(requests, 0);
+});
+
+test("one ticker updates only its two lists and cached detail, and replay is silent", (t) => {
+  const client = new QueryClient();
+  t.after(() => client.clear());
+  const instruments = Array.from({ length: 1000 }, (_, i) =>
+    composeInstrument({ ...symbol, symbol: String(i) }));
+  const tickers = instruments.map(({ symbol, curve_spot_price, last_price, market_value,
+    holder_count, open, high, low, volume_shares, volume_credit, change_ppm, trade_count, window_start }) =>
+    ({ symbol, curve_spot_price, last_price, market_value, holder_count, open, high, low,
+      volume_shares, volume_credit, change_ppm, trade_count, window_start }));
+  client.setQueryData(["ticker-cache"], tickers);
+  client.setQueryData(["instruments"], instruments);
+  for (const row of instruments.slice(0, 100)) client.setQueryData(["instrument", row.symbol], row);
+  const updates: string[] = [];
+  t.after(client.getQueryCache().subscribe(event => {
+    if (event.type === "updated") updates.push(event.query.queryKey.join("/"));
+  }));
+  const changed = { ...tickers[99], curve_spot_price: "2" };
+  applyTickers(client, [changed]);
+  assert.deepEqual(updates.sort(), ["instrument/99", "instruments", "ticker-cache"]);
+  const list = client.getQueryData<Instrument[]>(["instruments"])!;
+  const detail = client.getQueryData<Instrument>(["instrument", "99"])!;
+  assert.equal(list[99].curve_spot_price, "2");
+  assert.equal(detail.curve_spot_price, "2");
+  assert.deepEqual(list.map(row => row.symbol), tickers.map(row => row.symbol));
+  assert.equal(list[98], instruments[98]);
+  assert.equal(client.getQueryData(["instrument", "98"]), instruments[98]);
+  updates.length = 0;
+  applyTickers(client, [{ ...changed }]);
+  assert.deepEqual(updates, []);
+  assert.equal(client.getQueryData(["instruments"]), list);
+  assert.equal(client.getQueryData(["instrument", "99"]), detail);
+  applyTickers(client, [{ ...tickers[500], curve_spot_price: "3" }]);
+  assert.equal(client.getQueryCache().findAll({ queryKey: ["instrument"] }).length, 100);
+});
+
+test("an identical ticker recovers its invalidated lists and errored detail", async (t) => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  t.after(() => client.clear());
+  const row = composeInstrument(symbol);
+  const key = ["instrument", row.symbol];
+  applyTickers(client, [row]);
+  client.setQueryData(["instruments"], [row]);
+  client.setQueryData(key, row);
+  await client.invalidateQueries({ queryKey: ["instruments"] });
+  await assert.rejects(client.fetchQuery({ queryKey: key, queryFn: () => Promise.reject(new Error("offline")) }));
+  assert.equal(client.getQueryState(key)?.status, "error");
+  applyTickers(client, [row]);
+  assert.equal(client.getQueryState(["instruments"])?.isInvalidated, false);
+  assert.equal(client.getQueryState(key)?.status, "success");
 });

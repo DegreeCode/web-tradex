@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createOrderRetry } from "../src/lib/advanced-order";
+import { createOrderInputKey } from "../src/lib/order-input-key";
 import { ApiError, clearIdempotencyKeys, postIdempotentData } from "../src/lib/api";
 import type { OrderRequest } from "../src/lib/types";
 
@@ -111,4 +112,23 @@ test("local validation failures do not remember a payload", () => {
   assert.equal(retry.has("changed inputs"), false);
   retry.success(body);
   assert.equal(retry.has("inputs"), false);
+});
+
+test("unchanged form tuples reuse the JSON key and a committed edit still discards the frozen payload", (t) => {
+  const keyFor = createOrderInputKey();
+  const retry = createOrderRetry<object>();
+  const fields = { account: "A", quantity: "1", settings: { mode: "LIMIT", price: "5" } };
+  const json = t.mock.method(JSON, "stringify");
+  const original = keyFor(fields);
+  retry.prepare(original, () => ({}));
+  for (let i = 0; i < 10; i++) {
+    assert.equal(retry.has(keyFor({ ...fields, settings: { ...fields.settings } })), true);
+  }
+  assert.equal(json.mock.callCount(), 1);
+  fields.settings.price = "6";
+  retry.sync(keyFor(fields));
+  fields.settings.price = "5";
+  assert.equal(keyFor(fields), original);
+  assert.equal(retry.has(original), false);
+  assert.equal(json.mock.callCount(), 3);
 });

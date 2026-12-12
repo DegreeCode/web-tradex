@@ -21,6 +21,9 @@ export function useCandles(
   const query = useQuery({
     queryKey,
     queryFn: ({ signal }) => fetchCandleSnapshot(queryClient, symbol, interval, limit, signedIn, signal),
+    // The reducers share unchanged rows and cache window validation by array identity.
+    // Recursive sharing would rebuild that array on every trade and lose the cached result.
+    structuralSharing: false,
     enabled: Boolean(symbol) && enabled,
     // Keep the chart mounted during interval loads, never across symbols.
     placeholderData: (previousData, previousQuery) =>

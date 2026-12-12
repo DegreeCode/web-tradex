@@ -160,3 +160,17 @@ test("duplicate cross-tab revisions skip the full JSON parse and validation", (t
   assert.equal(changed!.next_since_version, "2");
   assert.equal(parses, 1);
 });
+
+test("a parsed storage revision always resolves to its own rows before adoption", (t) => {
+  clearSymbolMetadataCache();
+  t.after(clearSymbolMetadataCache);
+  const old = { schema_version: 3 as const, symbols: [withTagList(listed)], next_since_version: "1", saved_at: 1 };
+  writeSymbolMetadataCache(old);
+  const raw = JSON.stringify({ revision: "new", ...old, symbols: [], next_since_version: "2" });
+  const parsed = parseStoredSymbolMetadataCache(raw);
+  assert.ok(parsed);
+  assert.equal(parseStoredSymbolMetadataCache(raw), parsed);
+  assert.equal(readSymbolMetadataCache(), old);
+  assert.equal(adoptSymbolMetadataCache(parsed), old);
+  assert.deepEqual(readSymbolMetadataCache()?.symbols, []);
+});

@@ -2,7 +2,7 @@ import type { WsFrame } from "./types";
 
 // What the server's own snapshots hold: the newest 50 trades of a symbol and
 // the newest 50 disclosures.
-const TRADE_SNAPSHOT_SIZE = 50;
+export const TRADE_SNAPSHOT_SIZE = 50;
 const DISCLOSURE_SNAPSHOT_SIZE = 50;
 
 type Row = Record<string, unknown>;
@@ -47,14 +47,47 @@ function foldData(channel: string, current: unknown, change: unknown): unknown {
 
 function foldTickers(current: unknown, change: unknown): unknown {
   if (!Array.isArray(current) || !Array.isArray(change)) return current;
+  const rows = indexTickerSnapshot(current);
+  patchTickerSnapshot(rows, change);
+  return [...rows.values()];
+}
+
+function indexTickerSnapshot(current: unknown[]): Map<string, Row> {
   const rows = new Map<string, Row>();
   for (const row of current) if (isRow(row) && typeof row.symbol === "string") rows.set(row.symbol, row);
+  return rows;
+}
+
+function patchTickerSnapshot(rows: Map<string, Row>, change: unknown[]): void {
   for (const row of change) {
     if (!isRow(row) || typeof row.symbol !== "string") continue;
     if (row.deleted) rows.delete(row.symbol);
     else rows.set(row.symbol, row);
   }
-  return [...rows.values()];
+}
+
+/** The raw snapshot is observable until the first array delta normalizes its rows. */
+export class TickerSnapshot {
+  private readonly rows;
+  constructor(private frame: WsFrame) {
+    this.rows = Array.isArray(frame.data) ? indexTickerSnapshot(frame.data) : undefined;
+  }
+
+  update(update: WsFrame): void {
+    let data = this.frame.data;
+    if (this.rows && Array.isArray(update.data)) {
+      patchTickerSnapshot(this.rows, update.data);
+      data = undefined;
+    }
+    this.frame = { ...this.frame, data, seq: update.seq, version: update.version };
+  }
+
+  forSubscriber(): WsFrame {
+    if (this.rows && this.frame.data === undefined) {
+      this.frame = { ...this.frame, data: [...this.rows.values()] };
+    }
+    return this.frame;
+  }
 }
 
 function foldTrades(current: unknown, change: unknown): unknown {

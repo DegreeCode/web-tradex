@@ -1,18 +1,20 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { useCancelOrder, useOrders } from "@/lib/hooks/orders";
 import { errorMessage } from "@/lib/api";
 import { fmtPrice, fmtQuantity } from "@/lib/format";
 import type { MarginPosition } from "@/lib/margin";
 import type { Order } from "@/lib/types";
-import { ExitOrderDialog } from "../exit-order-dialog";
-import { OrderAmendDialog } from "../order-amend-dialog";
-import { OrderGroupDialog } from "../order-group-dialog";
+import { exitOrder } from "../order/order-dialog-loaders";
+import { preloadable } from "../preloadable";
 import { ConfirmDialog } from "../confirm-dialog";
 import { ErrorBlock, LoadMoreButton, OrderStatusChip } from "../primitives";
 import { useSessionAccess } from "../session-access";
+
+const amendDialog = preloadable(() => import("../order-amend-dialog").then(module => module.OrderAmendDialog));
+const groupDialog = preloadable(() => import("../order-group-dialog").then(module => module.OrderGroupDialog));
 
 export function MarginExitOrders({ position }: { position: MarginPosition }) {
   const [creating, setCreating] = useState(false);
@@ -30,6 +32,13 @@ export function MarginExitOrders({ position }: { position: MarginPosition }) {
       .flatMap((page) => page.data)
       .filter((order) => order.margin_position_id === position.position_id) ??
     [];
+  const canAmend = access.allowed && rows.some(order => order.status === "PENDING");
+  const hasGroups = rows.some(order => Boolean(order.group_id));
+  useEffect(() => {
+    if (access.allowed) exitOrder.preload();
+    if (canAmend) amendDialog.preload();
+    if (hasGroups) groupDialog.preload();
+  }, [access.allowed, canAmend, hasGroups]);
   return (
     <section className="space-y-2 rounded-xl bg-app-gray-50 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -114,32 +123,34 @@ export function MarginExitOrders({ position }: { position: MarginPosition }) {
         포지션 축소 시 실제 종료 수량이 줄 수 있어요. 전액 종료·청산·보관
         전환·상장폐지 시 예약도 자동 취소돼요.
       </p>
-      {creating ? (
-        <ExitOrderDialog
-          open
-          onOpenChange={setCreating}
-          symbol={position.symbol}
-          accountId={position.account_id}
-          maxQuantity={position.quantity}
-          marginPositionId={position.position_id}
-          marginSide={position.side}
-        />
-      ) : null}
-      {amending ? (
-        <OrderAmendDialog
-          key={amending.order_id}
-          order={amending}
-          onClose={() => setAmending(null)}
-        />
-      ) : null}
-      {groupId ? (
-        <OrderGroupDialog
-          key={groupId}
-          groupId={groupId}
-          onClose={() => setGroupId(null)}
-          onSelect={setGroupId}
-        />
-      ) : null}
+      <Suspense fallback={null}>
+        {creating ? (
+          <exitOrder.Component
+            open
+            onOpenChange={setCreating}
+            symbol={position.symbol}
+            accountId={position.account_id}
+            maxQuantity={position.quantity}
+            marginPositionId={position.position_id}
+            marginSide={position.side}
+          />
+        ) : null}
+        {amending ? (
+          <amendDialog.Component
+            key={amending.order_id}
+            order={amending}
+            onClose={() => setAmending(null)}
+          />
+        ) : null}
+        {groupId ? (
+          <groupDialog.Component
+            key={groupId}
+            groupId={groupId}
+            onClose={() => setGroupId(null)}
+            onSelect={setGroupId}
+          />
+        ) : null}
+      </Suspense>
       <ConfirmDialog
         open={Boolean(canceling)}
         onOpenChange={(open) => !open && setCanceling(null)}

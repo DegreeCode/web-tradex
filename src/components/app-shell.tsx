@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { Bell, ChevronRight, LogIn, LogOut } from "lucide-react";
 import { cn } from "cn";
 
@@ -23,7 +23,7 @@ import {
 import { useConnectionToast, useLiveNotificationToasts } from "@/lib/live-toasts";
 import { errorMessage } from "@/lib/api";
 import { toast } from "sonner";
-import { formatUnreadBadge } from "@/lib/notifications";
+import { formatUnreadBadge } from "@/lib/notifications/badge";
 import { SiteDisclaimer } from "@/components/site-disclaimer";
 import { BrandLogo } from "@/components/brand-logo";
 import { GuestBanner, LoginLink } from "@/components/guest";
@@ -72,7 +72,40 @@ function UnreadBadge({ label, className }: { label: string; className?: string }
   );
 }
 
+function BackgroundStreams({ authenticated }: { authenticated: boolean }) {
+  // These no-op for a guest: no socket opens and exchange info isn't read.
+  useExchangeInfo(true);
+  useTickerStream();
+  useMarketStateStream();
+  useDisclosureStream();
+  useSymbolMetadataSync();
+  // A linked session gets the same stream; the server leaves out events for
+  // accounts outside its scope.
+  usePrivateStream(authenticated);
+  useLiveNotificationToasts(authenticated);
+  useConnectionToast(authenticated);
+  return null;
+}
+
 export function AppShell({ children }: { children: React.ReactNode }) {
+  const { status } = useAuth();
+  const authenticated = status === "authenticated";
+  const unread = useUnreadNotifications(authenticated);
+  const unreadCount = authenticated ? (unread.data?.data.length ?? 0) : 0;
+  const unreadOverflow = authenticated && (unread.data?.page.has_more ?? false);
+  const unreadBadgeLabel = formatUnreadBadge(unreadCount, unreadOverflow);
+  return (
+    <>
+      <BackgroundStreams authenticated={authenticated} />
+      <Navigation unreadBadgeLabel={unreadBadgeLabel}>{children}</Navigation>
+    </>
+  );
+}
+
+const Navigation = memo(function Navigation({ children, unreadBadgeLabel }: {
+  children: React.ReactNode;
+  unreadBadgeLabel: string | null;
+}) {
   const pathname = usePathname();
   const router = useRouter();
   const { user, status, linkedScope } = useAuth();
@@ -86,23 +119,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const moreNav = moreNavFor(linked);
   const logout = useLogout();
   const [moreOpen, setMoreOpen] = useState(false);
-  const unread = useUnreadNotifications(authenticated);
-  const unreadCount = authenticated ? (unread.data?.data.length ?? 0) : 0;
-  const unreadOverflow = authenticated && (unread.data?.page.has_more ?? false);
-  const unreadBadgeLabel = formatUnreadBadge(unreadCount, unreadOverflow);
-
-  // These no-op for a guest: no socket opens and exchange info isn't read.
-  useExchangeInfo(true);
-  useTickerStream();
-  useMarketStateStream();
-  useDisclosureStream();
-  useSymbolMetadataSync();
-  // A linked session gets the same stream; the server leaves out events for
-  // accounts outside its scope.
-  usePrivateStream(authenticated);
-  useLiveNotificationToasts(authenticated);
-  useConnectionToast(authenticated);
-
   const initial = user?.username.slice(0, 1).toUpperCase() ?? "⋯";
   const loginButton =
     "flex items-center justify-center gap-1.5 rounded-xl bg-app-blue font-bold text-white hover:bg-app-blue-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-blue pressable";
@@ -381,4 +397,4 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </Drawer>
     </div>
   );
-}
+});

@@ -1,9 +1,10 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { apiPage, buildQuery } from "./api";
+import { ApiError, apiPage, buildQuery } from "./api";
 import {
   candleClockTimestamp, candleSnapshotFrom, candleSnapshotTo, reconcileCandleSnapshot,
-  mergeCandles, type CandlePage,
+  type CandlePage,
 } from "./candle-data";
+import { accumulateCandles } from "./candles/page";
 import { candleFetchTrades, candleTradeRuntimes, type CandleFetchBuffer } from "./candle-cache";
 import type { Candle, CandleInterval, Page } from "./types";
 
@@ -25,11 +26,11 @@ export async function fetchCandleSnapshot(
   const to = candleSnapshotTo(current, Date.now(), runtime?.latestTradeTimestamp);
   const pending: CandleFetchBuffer = [];
   pending.syncedThrough = to;
-  const fetchKey = JSON.stringify(queryKey);
+  const fetchKey = queryClient.defaultQueryOptions({ queryKey }).queryHash;
   candleFetchTrades.set(fetchKey, pending);
   try {
     let cursor: string | undefined;
-    let fetched: Candle[] = [];
+    const fetched = new Map<number, Candle>();
     let page: Page<Candle>;
     const seenCursors = new Set<string>();
     do {
@@ -41,15 +42,17 @@ export async function fetchCandleSnapshot(
       );
       // Finish the recovery range so preserving the old history cursor cannot
       // skip real rows. Materialization archives rows outside the live window.
-      fetched = mergeCandles(fetched, page.data);
-      const next = from && page.page.has_more ? page.page.next_cursor ?? undefined : undefined;
-      // A repeated cursor would otherwise loop forever on a bad server page.
-      cursor = next && !seenCursors.has(next) ? next : undefined;
-      if (next) seenCursors.add(next);
+      accumulateCandles(fetched, page.data);
+      cursor = from && page.page.has_more ? page.page.next_cursor ?? undefined : undefined;
+      if (cursor) {
+        // A partial range cannot advance the synchronization watermark.
+        if (seenCursors.has(cursor)) throw new ApiError(200, "INVALID_RESPONSE", "캔들 목록의 페이지가 반복됐어요");
+        seenCursors.add(cursor);
+      }
     } while (cursor);
     // Keep the older-history cursor: this request only advances the newest end.
     const latest = queryClient.getQueryData<CandlePage>(queryKey);
-    const result = reconcileCandleSnapshot(latest, { ...page, data: fetched }, interval,
+    const result = reconcileCandleSnapshot(latest, { ...page, data: [...fetched.values()] }, interval,
       to, pending, from, candleClockTimestamp(Date.now()));
     if (runtime && runtime.recoveryFrom === recoveryFrom) runtime.recoveryFrom = undefined;
     return result;

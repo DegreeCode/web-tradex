@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { accountLabel, resolveAccountId, singleAccountHeading } from "../src/lib/accounts";
+import { accountLabels, accountLabel, resolveAccountId, singleAccountHeading } from "../src/lib/accounts";
 
 const primary = { account_id: "acc_primary", is_primary: true };
 const extra = { account_id: "acc_extra", is_primary: false };
@@ -31,4 +31,11 @@ test("remembered accounts are restored only while accessible", () => {
   assert.equal(resolveAccountId([primary, extra], "deleted_account"), primary.account_id);
   assert.equal(resolveAccountId([extra], primary.account_id), extra.account_id);
   assert.equal(resolveAccountId([], extra.account_id), "");
+});
+
+test("bulk labels match individual headings, including grants with no primary", () => {
+  const second = { account_id: "acc_second", is_primary: false };
+  for (const accounts of [[], [extra], [primary], [extra, primary], [second, primary, extra], [extra, second]]) {
+    assert.deepEqual([...accountLabels(accounts)], accounts.map(row => [row.account_id, accountLabel(row, accounts)]));
+  }
 });

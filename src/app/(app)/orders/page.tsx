@@ -5,7 +5,7 @@ import dynamic from "next/dynamic";
 import { toast } from "sonner";
 
 import { ConfirmDialog } from "@/components/confirm-dialog";
-import { accountLabel } from "@/lib/accounts";
+import { useAccountLabels } from "@/components/account-labels";
 import {
   EmptyState,
   ErrorBlock,
@@ -71,6 +71,7 @@ export default function OrdersPage() {
   const [amending, setAmending] = useState<Order | null>(null);
   const [groupId, setGroupId] = useState<string | null>(null);
   const accounts = useAccounts();
+  const labels = useAccountLabels(accounts.data);
   const ordersQuery = useOrders(undefined, tab === "ORDERS", { account_id: accountId || undefined, status: FILTERS[filter] });
   const tradesQuery = useMyTrades(undefined, tab === "TRADES");
   const cancelOrder = useCancelOrder();
@@ -124,7 +125,7 @@ export default function OrdersPage() {
 
       {tab === "ORDERS" ? (
         <>
-          <label className="flex items-center gap-3 text-sm text-app-gray-500">주문 계좌<select aria-label="주문 계좌 필터" value={accountId} onChange={(e) => setAccountId(e.target.value)} className="min-w-0 rounded-xl bg-card p-3"><option value="">전체 계좌</option>{accounts.data?.map((account) => <option key={account.account_id} value={account.account_id}>{accountLabel(account, accounts.data ?? [])}</option>)}</select></label>
+          <label className="flex items-center gap-3 text-sm text-app-gray-500">주문 계좌<select aria-label="주문 계좌 필터" value={accountId} onChange={(e) => setAccountId(e.target.value)} className="min-w-0 rounded-xl bg-card p-3"><option value="">전체 계좌</option>{accounts.data?.map((account) => <option key={account.account_id} value={account.account_id}>{labels.get(account.account_id)}</option>)}</select></label>
           <div role="group" aria-label="주문 상태" className="flex gap-1.5 overflow-x-auto">
             {(Object.keys(FILTERS) as Filter[]).map((key) => (
               <button

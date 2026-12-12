@@ -279,3 +279,31 @@ test("an unparsable horizon bucket archives real rows when no live window can be
   assert.deepEqual(result.page, input.page);
   assert.deepEqual(input.data, rows);
 });
+
+test("a head trade checks one outgoing boundary and reads no archived rows", () => {
+  let liveReads = 0;
+  let archiveReads = 0;
+  const history = new Proxy(Array.from({ length: 20_000 }, (_, i) => candle(20_000 - i)), {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) archiveReads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const live = new Proxy(Array.from({ length: 200 }, (_, i) => candle(20_200 - i)), {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) liveReads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const current = { ...page(live), history };
+  const trade: PublicTrade = { symbol: "AAA.M", timestamp: live[0].timestamp, sequence: 1,
+    side: "BUY", price: "12", quantity: "1", credit: "12", fee: "0" };
+  const applied = applyTradeToCandlePage(current, "1m", 200, trade);
+  assert.ok(applied.data);
+  liveReads = 0;
+  const next = replaceCandlePageData(current, applied.data);
+  assert.equal(liveReads, 1);
+  assert.equal(archiveReads, 0);
+  assert.equal(next.history, history);
+  assert.equal(next.data[0].close, "12");
+});

@@ -2,11 +2,11 @@
 
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { applyMetadataTransition } from "../market/instruments";
 import { ApiError } from "../api";
 import {
   MARKET_STATE_CACHE_KEY,
   applySymbolMetadataCache,
-  applySymbolMetadataDelta,
   isMarketState,
   noteMarketStateTime,
   noteSymbolMetadataTimes,
@@ -52,8 +52,7 @@ export function useSymbolMetadataSync(enabled = true) {
           const previous = adoptSymbolMetadataCache(cache);
           if (previous === cache) return;
           noteSymbolMetadataTimes(cache);
-          applySymbolMetadataDelta(queryClient, previous, cache);
-          applySymbolMetadataCache(queryClient, cache);
+          applyMetadataTransition(queryClient, previous, cache);
         }
       } catch {
         // Ignore malformed cross-tab updates and keep the last valid cache.
@@ -76,8 +75,7 @@ export function useSymbolMetadataSync(enabled = true) {
         if (!isInitialSymbolMetadataValidationDone()) {
           const validated = await runInitialSymbolMetadataValidation(cache);
           if (stopped) return;
-          applySymbolMetadataDelta(queryClient, cache, validated);
-          applyCachedMetadata(validated);
+          applyMetadataTransition(queryClient, cache, validated);
           return;
         }
         if (Date.now() - cache.saved_at < SYMBOL_METADATA_SYNC_MS) {
@@ -86,8 +84,7 @@ export function useSymbolMetadataSync(enabled = true) {
         }
         const nextCache = await runSymbolMetadataSync(cache);
         if (stopped) return;
-        applySymbolMetadataDelta(queryClient, cache, nextCache);
-        applyCachedMetadata(nextCache);
+        applyMetadataTransition(queryClient, cache, nextCache);
       } catch (error) {
         if (error instanceof ApiError && error.code === "INVALID_REQUEST") {
           clearSymbolMetadataCache();

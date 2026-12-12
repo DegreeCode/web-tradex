@@ -6,7 +6,7 @@ import {
   candleSnapshotTo, compareTradeTimestamps, reconcileCandleSnapshot, type CandlePage,
   type BufferedCandleTrade,
 } from "../src/lib/candle-data";
-import { candleFetchTrades, candleTradeRuntimes, candleRuntime, retainCandleRuntime, updateCachedCandleQueries } from "../src/lib/candle-cache";
+import { candleFetchTrades, candleTradeRuntimes, candleRuntime, reconcileCandleTradeSnapshot, retainCandleRuntime, updateCachedCandleQueries } from "../src/lib/candle-cache";
 import { fetchCandleSnapshot } from "../src/lib/candle-query";
 import type { PublicTrade } from "../src/lib/types";
 
@@ -158,8 +158,7 @@ test("guest aggregate count survives an in-flight fetch buffer", async () => {
 });
 
 for (const phase of ["before", "during", "after"] as const) {
-  test(`initial WS snapshot ${phase} REST preserves the bootstrap tail without another request`, async () => {
-    const { candleRuntime, reconcileCandleTradeSnapshot } = await import("../src/lib/candle-cache");
+  test(`initial WS snapshot ${phase} REST preserves the bootstrap tail without another request`, () => {
     const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
     const key = ["candles", "REPLAY.M", "1s", 200];
     const runtime = candleRuntime("REPLAY.M");
@@ -196,8 +195,7 @@ for (const phase of ["before", "during", "after"] as const) {
   });
 }
 
-test("a repeated WS snapshot does not double-count live trades", async () => {
-  const { candleRuntime, reconcileCandleTradeSnapshot } = await import("../src/lib/candle-cache");
+test("a repeated WS snapshot does not double-count live trades", () => {
   const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
   const key = ["candles", "REPLAY.M", "1s", 200];
   const runtime = candleRuntime("REPLAY.M");
@@ -224,7 +222,6 @@ test("a client behind the server cannot refetch away an already-applied live tra
 });
 
 test("a truncated initial snapshot requests recovery only when its replay prefix is missing", async () => {
-  const { candleRuntime, reconcileCandleTradeSnapshot } = await import("../src/lib/candle-cache");
   for (const cutoff of [500, 800]) {
     const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
     const key = ["candles", "REPLAY.M", "1s", 200];
@@ -257,8 +254,7 @@ test("guest ticker daily count reset still advances the approximate close", () =
   assert.deepEqual([current.data[0].open, current.data[0].close, current.data[0].trade_count], ["20", "30", 2]);
 });
 
-test("a truncated snapshot buffered during REST recovers only an uncovered prefix", async () => {
-  const { candleRuntime, reconcileCandleTradeSnapshot } = await import("../src/lib/candle-cache");
+test("a truncated snapshot buffered during REST recovers only an uncovered prefix", () => {
   for (const cutoff of [500, 800]) {
     const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
     const key = ["candles", "REPLAY.M", "1s", 200];
@@ -306,4 +302,49 @@ test("REST recovery keeps every real candle across more than one live window", a
   assert.equal(real.at(-1)?.timestamp, at(0));
   assert.ok(real.some(candle => candle.timestamp === at(1000)), "the final recovery page survives");
   assert.deepEqual(result.page, current.page, "newest-end recovery keeps the older-history cursor");
+});
+
+test("a repeated candle cursor rejects an incomplete recovery and preserves its retry boundary", async (t) => {
+  const client = new QueryClient();
+  const key = ["candles", "REPLAY.M", "1s", 200];
+  const current = { ...rest(apply(empty(), trade(100, 1))), syncedThrough: at(500) };
+  client.setQueryData(key, current);
+  const runtime = candleRuntime("REPLAY.M");
+  runtime.recoveryFrom = at(100);
+  t.after(() => { client.clear(); candleTradeRuntimes.delete("REPLAY.M"); });
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({
+    data: current.data, page: { has_more: true, next_cursor: "stuck" },
+  }));
+  await assert.rejects(fetchCandleSnapshot(client, "REPLAY.M", "1s", 200, true, new AbortController().signal),
+    { code: "INVALID_RESPONSE" });
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(runtime.recoveryFrom, at(100));
+  assert.equal(client.getQueryData(key), current);
+  assert.equal(candleFetchTrades.has(JSON.stringify(key)), false);
+});
+
+test("one cache scan updates every active candle query and leaves inactive candles untouched", (t) => {
+  const count = 16;
+  const client = new QueryClient();
+  t.after(() => client.clear());
+  for (let i = 0; i < 100; i++) client.setQueryData(["unrelated", i], i);
+  const initial = rest(apply(empty(), trade(100, 1)));
+  for (let i = 0; i < count; i++) {
+    const observer = new QueryObserver(client, {
+      queryKey: ["candles", "REPLAY.M", "1s", 100 + i],
+      initialData: initial, staleTime: Infinity,
+    });
+    t.after(observer.subscribe(() => {}));
+  }
+  const inactive = ["candles", "REPLAY.M", "1s", 500];
+  client.setQueryData(inactive, initial);
+  const all = t.mock.method(client.getQueryCache(), "findAll");
+  const exact = t.mock.method(client.getQueryCache(), "find");
+  assert.deepEqual(updateCachedCandleQueries(client, "REPLAY.M", trade(300, 2)), { updated: true, needsRecovery: false });
+  assert.equal(all.mock.callCount(), 1);
+  assert.equal(exact.mock.callCount(), 0);
+  for (let i = 0; i < count; i++) {
+    assert.equal(client.getQueryData<CandlePage>(["candles", "REPLAY.M", "1s", 100 + i])?.data[0].trade_count, 2);
+  }
+  assert.equal(client.getQueryData(inactive), initial);
 });

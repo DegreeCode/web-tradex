@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   applySymbolTradingState,
   applyTradePriceOverlay,
@@ -12,8 +12,11 @@ import {
   refreshSymbolMetadata,
   writeMarketStateCache,
 } from "../market-cache";
+import { configureMarketLists, updateMarketData } from "../market/query-data";
+import { isSignedIn } from "../session-mode";
 import { fetchAllPages } from "../symbol-metadata";
 import type { Instrument, Ticker, WsFrame } from "../types";
+import { getSocket } from "../ws";
 import { useChannelFrames } from "./socket";
 
 // A guest's market screens poll one ticker request every 5 seconds: 12 of the
@@ -29,22 +32,51 @@ const TICKER_FIELDS = [
 ] as const satisfies readonly (keyof Ticker)[];
 
 function sameTicker(left: Ticker, right: Ticker): boolean {
-  return TICKER_FIELDS.every((field) => left[field] === right[field]);
+  return left === right || TICKER_FIELDS.every((field) => left[field] === right[field]);
 }
 
-function shareRows<T>(old: T[] | undefined, next: T[]): T[] {
+function snapshotRows(old: Ticker[] | undefined, changed: ReadonlyMap<string, LiveTicker>): Ticker[] {
+  const next: Ticker[] = [];
+  let previous: Map<string, Ticker> | undefined;
+  for (const ticker of changed.values()) {
+    if (ticker.deleted) continue;
+    let before = old?.[next.length];
+    if (old && before?.symbol !== ticker.symbol) {
+      // Only index a previous snapshot if the server reordered or added rows.
+      previous ??= new Map(old.map(row => [row.symbol, row]));
+      before = previous.get(ticker.symbol);
+    }
+    next.push(before && sameTicker(before, ticker) ? before : ticker);
+  }
   return old?.length === next.length && old.every((row, index) => row === next[index]) ? old : next;
 }
 
-function preserveRowIdentity(queryClient: QueryClient, key: "ticker-cache" | "instruments"): void {
-  // These mergers preserve row identity themselves. Query's recursive sharing
-  // otherwise traverses every field of thousands of rows on each frame.
-  const queryKey = [key];
-  const query = queryClient.getQueryCache().find({ queryKey, exact: true });
-  if (query) {
-    if (query.options.structuralSharing !== false) query.setOptions({ ...query.options, structuralSharing: false });
-  } else {
-    queryClient.setQueryDefaults(queryKey, { ...queryClient.getQueryDefaults(queryKey), structuralSharing: false });
+/** Small deltas use exact keys. Large frames visit only the cached detail views. */
+function patchDetails(client: QueryClient, changed: ReadonlyMap<string, LiveTicker>): void {
+  let deleted = false;
+  for (const ticker of changed.values()) {
+    if (!ticker.deleted) continue;
+    clearDeletedSymbolState(ticker.symbol);
+    deleted = true;
+  }
+  if (deleted) {
+    client.removeQueries({
+      queryKey: ["instrument"],
+      predicate: ({ queryKey }) => typeof queryKey[1] === "string" && Boolean(changed.get(queryKey[1])?.deleted),
+    });
+  }
+  const patch = (ticker: LiveTicker) => {
+    if (ticker.deleted) return;
+    updateMarketData<Instrument>(client, ["instrument", ticker.symbol], old =>
+      old && replaceEqualDeep(old, applyTradePriceOverlay({ ...old, ...ticker })));
+  };
+  if (changed.size <= 16) {
+    for (const ticker of changed.values()) patch(ticker);
+    return;
+  }
+  for (const { queryKey } of client.getQueryCache().findAll({ queryKey: ["instrument"] })) {
+    const ticker = typeof queryKey[1] === "string" && changed.get(queryKey[1]);
+    if (ticker) patch(ticker);
   }
 }
 
@@ -53,17 +85,11 @@ function preserveRowIdentity(queryClient: QueryClient, key: "ticker-cache" | "in
  * replaces the cache; anything else (stream updates, polled pages) merges.
  */
 export function applyTickers(queryClient: QueryClient, rows: LiveTicker[], snapshot = false): void {
-  const changed = new Map(rows.map((ticker) => [ticker.symbol, ticker]));
-  preserveRowIdentity(queryClient, "ticker-cache");
-  preserveRowIdentity(queryClient, "instruments");
-  queryClient.setQueryData<Ticker[]>(["ticker-cache"], (old) => {
-    if (snapshot || !old) {
-      const previous = new Map(old?.map((ticker) => [ticker.symbol, ticker]));
-      return shareRows(old, rows.filter((ticker) => !ticker.deleted).map((ticker) => {
-        const before = previous.get(ticker.symbol);
-        return before && sameTicker(before, ticker) ? before : ticker;
-      }));
-    }
+  const changed = new Map<string, LiveTicker>();
+  for (const ticker of rows) changed.set(ticker.symbol, ticker);
+  configureMarketLists(queryClient);
+  updateMarketData<Ticker[]>(queryClient, ["ticker-cache"], (old) => {
+    if (snapshot || !old) return snapshotRows(old, changed);
     const additions = new Set(changed.keys());
     let next: Ticker[] | undefined;
     old.forEach((ticker, index) => {
@@ -83,7 +109,7 @@ export function applyTickers(queryClient: QueryClient, rows: LiveTicker[], snaps
     }
     return next ?? old;
   });
-  queryClient.setQueryData<Instrument[]>(["instruments"], (old) => {
+  updateMarketData<Instrument[]>(queryClient, ["instruments"], (old) => {
     if (!old) return old;
     let next: Instrument[] | undefined;
     old.forEach((instrument, index) => {
@@ -98,15 +124,13 @@ export function applyTickers(queryClient: QueryClient, rows: LiveTicker[], snaps
     });
     return next ?? old;
   });
-  for (const ticker of rows) {
-    if (!ticker.deleted) continue;
-    clearDeletedSymbolState(ticker.symbol);
-    queryClient.removeQueries({ queryKey: ["instrument", ticker.symbol] });
-  }
-  queryClient.setQueriesData<Instrument>({ queryKey: ["instrument"] }, (old) => {
-    const ticker = old && changed.get(old.symbol);
-    return old && ticker && !ticker.deleted ? applyTradePriceOverlay({ ...old, ...ticker }) : old;
-  });
+  patchDetails(queryClient, changed);
+}
+
+/** A poll can finish after the socket has already resumed ownership of prices. */
+export function applyPolledTickers(client: QueryClient, rows: Ticker[], signal: AbortSignal): void {
+  if (signal.aborted || (isSignedIn() && getSocket("public").getStatus() === "open")) return;
+  applyTickers(client, rows);
 }
 
 export function useTickerStream(enabled = true) {

@@ -1,5 +1,6 @@
 import { replaceEqualDeep, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 
+import { metadataFor } from "./metadata/lookup";
 import { readSymbolMetadataCache } from "./symbol-metadata";
 import type { Disclosure, MarketSymbol, Page } from "./types";
 
@@ -33,17 +34,18 @@ export function mergeDisclosurePage(
 export function currentDisclosures(
   queryClient: QueryClient, rows: Disclosure[], symbol?: string,
 ): Disclosure[] {
-  const listings = new Map(listingsByClient.get(queryClient));
-  for (const item of readSymbolMetadataCache()?.symbols ?? []) {
-    const known = listings.get(item.symbol);
-    if (!known || item.listing_sequence > known.listing_sequence) listings.set(item.symbol, item);
-  }
-  return rows.filter((row) => {
-    const listing = listings.get(row.symbol || symbol || "");
+  const known = listingsByClient.get(queryClient);
+  const persisted = readSymbolMetadataCache();
+  const current = rows.filter((row) => {
+    const key = row.symbol || symbol || "";
+    const local = known?.get(key);
+    const stored = metadataFor(persisted, key);
+    const listing = stored && (!local || stored.listing_sequence > local.listing_sequence) ? stored : local;
     if (!listing) return true;
     const listedAt = Date.parse(listing.listed_at);
     return !Number.isFinite(listedAt) || Date.parse(row.occurred_at) >= listedAt;
   });
+  return current.length === rows.length ? rows : current;
 }
 
 /** Drop previous-listing rows and restart pagination when metadata catches up. */

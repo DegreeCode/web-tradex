@@ -1,6 +1,7 @@
 "use client";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { metadataFor } from "../metadata/lookup";
 import { ApiError, apiData, apiPage, buildQuery } from "../api";
 import {
   applyTradePriceOverlay,
@@ -14,7 +15,7 @@ import {
 import { ensureSymbolMetadataCache, readSymbolMetadataCache } from "../symbol-metadata";
 import type { MarketState, Ticker, TickerSort } from "../types";
 import { useSocketStatus } from "./socket";
-import { applyTickers, GUEST_TICKER_POLL_MS } from "./tickers";
+import { applyPolledTickers, GUEST_TICKER_POLL_MS } from "./tickers";
 
 const TICKER_ORDER_LIMIT = 100;
 
@@ -67,7 +68,7 @@ export function useTickerOrder(sort: TickerSort) {
           `/api/v1/market/tickers${buildQuery({ sort, limit: POLLED_TICKER_LIMIT })}`,
           { signal },
         );
-        applyTickers(queryClient, page.data);
+        applyPolledTickers(queryClient, page.data, signal);
         return [...new Set(page.data.map((ticker) => ticker.symbol))].slice(0, TICKER_ORDER_LIMIT);
       }
       const page = await apiPage<string>(
@@ -94,12 +95,12 @@ export function useInstrument(symbol: string | undefined) {
     queryKey: ["instrument", lookupSymbol],
     queryFn: async () => {
       const cache = await ensureSymbolMetadataCache();
-      let metadata = cache.symbols.find((item) => item.symbol === lookupSymbol);
+      let metadata = metadataFor(cache, lookupSymbol);
       if (!metadata && lookupSymbol) {
         // The shared cache only syncs once a minute, so a symbol listed since
         // then (e.g. opened from a shared link) is looked up directly once.
         await refreshSymbolMetadata(queryClient, lookupSymbol);
-        metadata = readSymbolMetadataCache()?.symbols.find((item) => item.symbol === lookupSymbol);
+        metadata = metadataFor(readSymbolMetadataCache(), lookupSymbol);
       }
       if (!metadata) {
         throw new ApiError(404, "NOT_FOUND", "종목을 찾을 수 없어요");

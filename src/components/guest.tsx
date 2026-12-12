@@ -5,7 +5,6 @@ import { Suspense } from "react";
 import { usePathname, useSearchParams } from "next/navigation";
 import { Eye, LogIn } from "lucide-react";
 import { cn } from "cn";
-
 import { fmtPrice } from "@/lib/format";
 import { loginHref } from "@/lib/routes";
 import type { Instrument } from "@/lib/types";
@@ -87,6 +86,10 @@ export function GuestDetailsNotice() {
 
 /** The mobile order bar for a guest: same place as 매수·매도, leading to sign-in. */
 export function GuestOrderBar({ instrument }: { instrument: Instrument }) {
+  return <GuestQuoteBar instrument={instrument} />;
+}
+
+export function GuestQuoteBar({ instrument }: { instrument: Pick<Instrument, "symbol" | "curve_spot_price"> }) {
   return (
     <div className="fixed inset-x-0 bottom-[calc(61px+env(safe-area-inset-bottom))] z-20 border-t border-app-gray-200 bg-card/95 px-4 py-2.5 backdrop-blur">
       <div className="mx-auto flex max-w-[1280px] items-center gap-2">

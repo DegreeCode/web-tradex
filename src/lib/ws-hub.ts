@@ -1,6 +1,6 @@
 import { ApiError } from "./api";
 import type { WsFrame } from "./types";
-import { canFoldSnapshot, foldSnapshot } from "./ws-snapshots";
+import { canFoldSnapshot, foldSnapshot, TickerSnapshot } from "./ws-snapshots";
 import {
   WS_PROTOCOL_VERSION,
   type ClientMessage,
@@ -60,7 +60,7 @@ export class SocketHub {
   private privateSocket: HubSocket;
   private unwirePrivate: () => void;
   // Latest snapshot of each live channel with the updates since folded in.
-  private readonly snapshots = new Map<string, WsFrame>();
+  private readonly snapshots = new Map<string, WsFrame | TickerSnapshot>();
   // Channels whose snapshot has already gone out on this connection.
   private readonly live = new Set<string>();
   private readonly pendingTickets = new Map<number, PendingTicket>();
@@ -184,7 +184,8 @@ export class SocketHub {
     if (!shared) return;
     const snapshot = this.snapshots.get(channel);
     if (snapshot) {
-      this.post(tab.port, { type: "frame", kind: "public", frame: snapshot });
+      const frame = snapshot instanceof TickerSnapshot ? snapshot.forSubscriber() : snapshot;
+      this.post(tab.port, { type: "frame", kind: "public", frame });
     } else if (this.live.has(channel)) {
       // No folded copy to hand over: ask the server for a new snapshot, which
       // every subscriber of the channel then receives.
@@ -227,10 +228,11 @@ export class SocketHub {
     if (!subscribers) return;
     if (stream && frame.type === "snapshot") {
       this.live.add(stream);
-      if (canFoldSnapshot(stream)) this.snapshots.set(stream, frame);
+      if (canFoldSnapshot(stream)) this.snapshots.set(stream, stream === "tickers" ? new TickerSnapshot(frame) : frame);
     } else if (stream && frame.type === "update") {
       const snapshot = this.snapshots.get(stream);
-      if (snapshot) this.snapshots.set(stream, foldSnapshot(snapshot, frame));
+      if (snapshot instanceof TickerSnapshot) snapshot.update(frame);
+      else if (snapshot) this.snapshots.set(stream, foldSnapshot(snapshot, frame));
     }
     for (const tab of subscribers) this.post(tab.port, { type: "frame", kind: "public", frame });
   }
