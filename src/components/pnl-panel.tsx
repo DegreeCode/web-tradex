@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { toast } from "sonner";
+import { uppercaseSymbolInput } from "@/lib/symbol-input";
 import { ApiError, errorMessage } from "@/lib/api";
 import { compareDecimal, fmtDateTime, fmtSigned, shortId } from "@/lib/format";
 import { usePnL } from "@/lib/advanced-order-hooks";
@@ -68,7 +69,7 @@ export function PnLPanel({
             toast.error("올바른 기준 시각을 입력해주세요");
             return;
           }
-          setSymbol(symbolInput.trim().toUpperCase());
+          setSymbol(uppercaseSymbolInput(symbolInput.trim()));
           setAsOf(date?.toISOString());
         }}
       >

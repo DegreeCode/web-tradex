@@ -1,5 +1,5 @@
-import { ApiError } from "./api";
-import { compareDecimal, fmtDecimal } from "./format";
+import { ApiError, isDefinitiveMutationFailure } from "./api";
+import { compareDecimal, fmtDecimal, isPositiveDecimal } from "./format";
 import type { MarginPosition, MarginPositionsData } from "./margin";
 
 export type MarginClosureAttempt = {
@@ -14,6 +14,30 @@ export type MarginClosureAttempt = {
 };
 
 export type MarginClosureReturn = "PROFIT" | "LOSS" | "NEUTRAL" | "UNKNOWN";
+
+export type MarginClosureSnapshot = {
+  attempts: MarginClosureAttempt[];
+  inFlightId?: string;
+};
+
+/** Restore only on account re-entry, not for every request in the batch. */
+export function restoreMarginClosures({ attempts, inFlightId }: MarginClosureSnapshot): MarginClosureAttempt[] {
+  return attempts.map((attempt) => {
+    if (inFlightId !== undefined && attempt.position.position_id === inFlightId) {
+      return {
+        ...attempt,
+        state: "unknown",
+        error: new Error("계좌를 전환해 요청 결과를 확인하지 못했어요"),
+      };
+    }
+    if (attempt.state !== "pending") return attempt;
+    return {
+      ...attempt,
+      state: "skipped",
+      error: new Error("요청을 실행하기 전에 작업이 중단됐어요"),
+    };
+  });
+}
 
 /** Accept estimateMarginReturnPercent's output without importing its React module. */
 export function classifyMarginClosureReturn(percent: string | null): MarginClosureReturn {
@@ -31,6 +55,13 @@ type LoadMarginPage = (
 
 function checkCurrent(isCurrent: () => boolean) {
   if (!isCurrent()) throw new DOMException("마진 작업이 취소됐어요", "AbortError");
+}
+
+function checkOpenQuantity(position: MarginPosition) {
+  const { quantity } = position;
+  if (typeof quantity !== "string" || !/^\d+(?:\.\d{1,8})?$/.test(quantity) || !isPositiveDecimal(quantity)) {
+    throw new Error("남은 포지션 수량을 확인하지 못했어요");
+  }
 }
 
 /** Finish the account's entire scan before offering any positions for closure. */
@@ -54,6 +85,7 @@ export async function prepareMarginClosures(
     for (const position of data.positions) {
       // Fail closed if an endpoint ever ignores the account filter.
       if (position.account_id !== accountId) throw new Error("선택한 계좌의 포지션인지 확인하지 못했어요");
+      if (position.status === "OPEN") checkOpenQuantity(position);
       positions.set(position.position_id, position);
     }
     if (!data.page.has_more) break;
@@ -70,17 +102,13 @@ export async function prepareMarginClosures(
 }
 
 export function marginClosureFailureState(error: unknown): "failed" | "unknown" {
-  return error instanceof ApiError && error.status >= 400 && error.status < 500 &&
-    !["IDEMPOTENCY_IN_PROGRESS", "IDEMPOTENCY_KEY_REUSED", "INVALID_RESPONSE"].includes(error.code)
-    ? "failed"
-    : "unknown";
+  return error instanceof ApiError && error.code !== "INVALID_RESPONSE" && isDefinitiveMutationFailure(error)
+    ? "failed" : "unknown";
 }
 
 /** Match postIdempotentData's existing key-retention rules; never replay with a new key. */
 export function canRetryMarginClosure(attempt: MarginClosureAttempt): boolean {
-  if (attempt.state !== "unknown" || !(attempt.error instanceof ApiError)) return false;
-  const { status, code } = attempt.error;
-  return !(status >= 400 && status < 500 && code !== "IDEMPOTENCY_KEY_REUSED" && code !== "IDEMPOTENCY_IN_PROGRESS");
+  return attempt.state === "unknown" && attempt.error instanceof ApiError && !isDefinitiveMutationFailure(attempt.error);
 }
 
 export const MAX_MARGIN_CLOSURE_ROUNDS = 20;
@@ -97,12 +125,15 @@ export async function executeMarginClosures(
   attempts: MarginClosureAttempt[],
   isCurrent: () => boolean,
   onProgress: (attempts: MarginClosureAttempt[]) => void,
+  mode: "initial" | "retry" = "initial",
 ): Promise<MarginClosureAttempt[]> {
   const results = [...attempts];
   for (let index = 0; index < results.length; index++) {
     checkCurrent(isCurrent);
     const attempt = results[index];
-    if (attempt.state !== "pending") continue;
+    // Until its own retry starts, an earlier unknown outcome must survive
+    // an interrupted batch and account switches with its original error.
+    if (mode === "retry" ? !canRetryMarginClosure(attempt) : attempt.state !== "pending") continue;
     let rounds = attempt.rounds ?? 0;
     let latestResult = attempt.result;
     let previousQuantity = latestResult?.status === "OPEN" ? latestResult.quantity : attempt.position.quantity;
@@ -119,6 +150,7 @@ export async function executeMarginClosures(
           (result.status !== "OPEN" && result.status !== "CLOSED")) {
           throw new Error("청산 결과를 확인할 수 없어요");
         }
+        if (result.status === "OPEN") checkOpenQuantity(result);
         latestResult = result;
         if (result.status === "CLOSED") {
           results[index] = {
@@ -126,8 +158,7 @@ export async function executeMarginClosures(
             error: undefined, reconciliationError: undefined,
           };
         } else {
-          const madeProgress = typeof result.quantity === "string" && typeof previousQuantity === "string" &&
-            compareDecimal(result.quantity, previousQuantity) < 0;
+          const madeProgress = compareDecimal(result.quantity, previousQuantity) < 0;
           results[index] = {
             ...attempt, result, state: "partial", rounds,
             error: undefined, reconciliationError: undefined,
@@ -172,9 +203,7 @@ export function marginClosureFromPosition(attempt: MarginClosureAttempt, positio
   switch (position.status) {
     case "CLOSED": state = "closed"; break;
     case "OPEN":
-      if (typeof position.quantity !== "string" || !/^\d+(?:\.\d+)?$/.test(position.quantity)) {
-        throw new Error("남은 포지션 수량을 확인하지 못했어요");
-      }
+      checkOpenQuantity(position);
       state = "open";
       break;
     case "LIQUIDATING":
@@ -217,7 +246,8 @@ export async function reconcileMarginClosures(
 }
 
 export function marginClosureSummary(attempts: MarginClosureAttempt[]): string {
-  const count = (state: MarginClosureAttempt["state"]) => attempts.filter((attempt) => attempt.state === state).length;
-  const observed = `${count("open") ? ` · 보유 중 ${count("open")}건` : ""}${count("system") ? ` · 시스템 정산 중/완료 ${count("system")}건` : ""}`;
-  return `전체 종료 ${count("closed")}건 · 일부 종료 ${count("partial")}건${observed} · 실패 ${count("failed")}건 · 결과 미확인 ${count("unknown")}건 · 미실행 ${count("pending") + count("skipped")}건`;
+  const counts = { pending: 0, skipped: 0, closed: 0, partial: 0, failed: 0, unknown: 0, open: 0, system: 0 };
+  for (const { state } of attempts) counts[state]++;
+  const observed = `${counts.open ? ` · 보유 중 ${counts.open}건` : ""}${counts.system ? ` · 시스템 정산 중/완료 ${counts.system}건` : ""}`;
+  return `전체 종료 ${counts.closed}건 · 일부 종료 ${counts.partial}건${observed} · 실패 ${counts.failed}건 · 결과 미확인 ${counts.unknown}건 · 미실행 ${counts.pending + counts.skipped}건`;
 }

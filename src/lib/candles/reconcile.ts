@@ -15,28 +15,31 @@ import {
 import type { CandleInterval, Page, Candle } from "../types";
 import { materializeCandlePage } from "./window";
 
-/** Include every already-applied WS trade in the snapshot, even if the client
- * clock is behind. One nanosecond makes the known timestamp inclusive via `to`.
+/** Include every already-applied WS trade even if the client clock is behind.
  * Never use a future client timestamp as a REST synchronization watermark. */
 export function candleSnapshotTo(page: CandlePage | undefined, now: number, observedTimestamp?: string): string {
   let to = candleClockTimestamp(now);
   if (page?.syncedThrough && compareTradeTimestamps(page.syncedThrough, to) > 0) to = page.syncedThrough;
-  const observed = (page?.data ?? []).map(candle => (candle as OrderedCandle).tradeOrder?.latestTimestamp ?? (candle as OrderedCandle).tradeOrder?.last.timestamp);
-  observed.push(observedTimestamp);
-  for (const last of observed) {
-    if (!last || compareTradeTimestamps(last, to) < 0) continue;
-    const millis = parseTime(last);
-    const nanos = Number((last.match(/\.(\d+)/)?.[1] ?? "").padEnd(9, "0").slice(3, 9)) + 1;
-    to = new Date(millis + Math.floor(nanos / 1_000_000)).toISOString().replace(
-      /Z$/, `${String(nanos % 1_000_000).padStart(6, "0")}Z`,
-    );
+  let latest = observedTimestamp;
+  for (const candle of page?.data ?? []) {
+    const order = (candle as OrderedCandle).tradeOrder;
+    const last = order?.latestTimestamp ?? order?.last.timestamp;
+    if (last && (!latest || compareTradeTimestamps(last, latest) > 0)) latest = last;
   }
-  return to;
+  if (!latest || compareTradeTimestamps(latest, to) < 0) return to;
+  // The exclusive bound must survive PostgreSQL's microsecond precision.
+  // Adding just a nanosecond can truncate back to the trade being fetched.
+  const micros = Number((latest.match(/\.(\d+)/)?.[1] ?? "").padEnd(6, "0").slice(3, 6)) + 1;
+  return new Date(parseTime(latest) + Math.floor(micros / 1_000)).toISOString().replace(
+    /Z$/, `${String(micros % 1_000).padStart(3, "0")}000Z`,
+  );
 }
 
 /** Recovery must include the ambiguous bucket, not just the newest real one. */
 export function candleSnapshotFrom(page: CandlePage | undefined, interval: CandleInterval, recoveryFrom?: string): string | undefined {
-  const latest = page?.data.find(candle => !candle.synthetic)?.timestamp;
+  // The clock can roll every real candle into history. This is still a
+  // recovery with an existing history cursor, not a first-page bootstrap.
+  const latest = page?.data.find(candle => !candle.synthetic)?.timestamp ?? page?.history?.[0]?.timestamp;
   // A late WS event buffered during this fetch may predate the newest real
   // bucket. Fetch every bucket not already covered by the previous snapshot.
   const synced = page?.syncedThrough ? candleBucketTimestamp(page.syncedThrough, interval) : undefined;

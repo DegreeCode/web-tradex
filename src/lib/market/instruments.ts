@@ -4,6 +4,9 @@ import type { MarketSymbol, Ticker, Instrument } from "../types";
 import type { QueryClient } from "@tanstack/react-query";
 import { applyTradePriceOverlay, lastTradingEventTimestamps, GLOBAL_EVENT_KEY, tradePriceOverlays } from "./state";
 import type { SymbolMetadataCache } from "../symbol-metadata";
+import { candleRuntime, candleTradeRuntimes } from "../candle-cache";
+import { isSignedIn } from "../session-mode";
+import { getSocket } from "../ws";
 import { reconcileDisclosureListings } from "../disclosure-cache";
 
 // ---------------------------------------------------------------------------
@@ -62,10 +65,39 @@ export function findCachedTicker(queryClient: QueryClient, symbol: string): Tick
   return index === undefined ? undefined : tickers?.[index];
 }
 
+// A reused symbol has independent trade sequences, ticker values and history
+// cursors. Cancel old requests before starting the new listing's first page.
+function reconcileListings(client: QueryClient, symbols: MarketSymbol[], previous?: SymbolMetadataCache | null) {
+  const relisted = reconcileDisclosureListings(client, symbols, previous);
+  if (!relisted.size) return;
+  updateMarketData<Ticker[]>(client, ["ticker-cache"], rows =>
+    rows?.filter(row => !relisted.has(row.symbol)),
+  );
+  // A new quote may have arrived before the metadata. One fresh snapshot
+  // restores every cleared symbol even if its price never changes again.
+  const socket = isSignedIn() ? getSocket("public") : undefined;
+  socket?.resubscribe("tickers");
+  for (const symbol of relisted) {
+    tradePriceOverlays.delete(symbol);
+    if (candleTradeRuntimes.delete(symbol)) {
+      candleRuntime(symbol);
+      socket?.resubscribe(`trades:${symbol}`);
+    }
+  }
+  void client.resetQueries({
+    predicate: ({ queryKey: [root, symbol] }) => typeof symbol === "string" && relisted.has(symbol) &&
+      (root === "candles" || root === "symbol-trades" || root === "ticker"),
+  });
+}
+
+function sameListing(symbol: MarketSymbol, previous?: Instrument) {
+  return previous?.listing_sequence === symbol.listing_sequence ? previous : undefined;
+}
+
 /** Re-composes a mounted instrument detail; unmounted symbols compose on demand. */
 function updateInstrumentDetail(queryClient: QueryClient, symbol: MarketSymbol, ticker: Ticker | undefined) {
   updateMarketData<Instrument>(queryClient, ["instrument", symbol.symbol], old =>
-    old && retainInstrument(old, applyTradePriceOverlay(composeInstrument(symbol, ticker ?? old))),
+    old && retainInstrument(old, applyTradePriceOverlay(composeInstrument(symbol, ticker ?? sameListing(symbol, old)))),
   );
 }
 
@@ -101,7 +133,7 @@ export function applyMetadataTransition(
   const patchDetails = previous !== undefined && previous?.symbols !== next.symbols;
   if (!composeList && !patchDetails) return;
   pruneDeletedSymbols(queryClient, symbolSlots(next.symbols));
-  reconcileDisclosureListings(queryClient, next.symbols);
+  reconcileListings(queryClient, next.symbols, previous);
   const tickers = tickersBySymbol(queryClient);
   const previousRows = composeList ? new Map(old?.map(row => [row.symbol, row])) : undefined;
   const list = composeList ? [] as Instrument[] : undefined;
@@ -109,11 +141,11 @@ export function applyMetadataTransition(
     const ticker = tickers.get(symbol.symbol);
     if (list) {
       const prior = previousRows?.get(symbol.symbol);
-      list.push(retainInstrument(prior, composeInstrument(symbol, ticker ?? prior)));
+      list.push(retainInstrument(prior, composeInstrument(symbol, ticker ?? sameListing(symbol, prior))));
     }
     if (patchDetails) {
       const before = metadataFor(previous, symbol.symbol);
-      if (!before || before.version !== symbol.version || before.updated_at !== symbol.updated_at ||
+      if (!before || before.listing_sequence !== symbol.listing_sequence || before.version !== symbol.version || before.updated_at !== symbol.updated_at ||
           before.state !== symbol.state) updateInstrumentDetail(queryClient, symbol, ticker);
     }
   }
@@ -134,14 +166,14 @@ export function applySymbolMetadataDelta(
 }
 
 export function applySymbolToQueryCaches(queryClient: QueryClient, symbol: MarketSymbol): void {
-  reconcileDisclosureListings(queryClient, [symbol]);
+  reconcileListings(queryClient, [symbol]);
   const ticker = findCachedTicker(queryClient, symbol.symbol);
   updateMarketData<Instrument[]>(queryClient, ["instruments"], (old) => {
     if (!old) return old;
     const index = symbolSlots(old).get(symbol.symbol);
     if (index === undefined) return [...old, applyTradePriceOverlay(composeInstrument(symbol, ticker))];
     const row = old[index];
-    const next = retainInstrument(row, applyTradePriceOverlay(composeInstrument(symbol, ticker ?? row)));
+    const next = retainInstrument(row, applyTradePriceOverlay(composeInstrument(symbol, ticker ?? sameListing(symbol, row))));
     if (row === next) return old;
     const list = old.slice();
     list[index] = next;

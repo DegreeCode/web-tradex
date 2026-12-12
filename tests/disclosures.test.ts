@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
-import { loadDisclosurePage, reconcileDisclosures, invalidateDisclosureQueries } from "../src/lib/hooks/disclosures";
+import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/react-query";
+import { disclosureListOptions, loadDisclosurePage, reconcileDisclosures, invalidateDisclosureQueries } from "../src/lib/hooks/disclosures";
 import { applySymbolMetadataCache, cacheSymbolMetadata } from "../src/lib/market-cache";
 import type { Disclosure, MarketSymbol } from "../src/lib/types";
 
@@ -189,4 +189,64 @@ test("a disclosure gap invalidates all lists but refetches only active observers
   await invalidateDisclosureQueries(client);
   assert.deepEqual(requests, ["AAA.M"]);
   assert.equal(client.getQueryState(options("BBB.M").queryKey)?.isInvalidated, true);
+});
+
+test("a disclosure arriving during a cursor request survives the combined query result", async (t) => {
+  const client = new QueryClient();
+  t.after(() => client.clear());
+  const observer = new InfiniteQueryObserver(client, {
+    ...disclosureListOptions({ symbol: "AAA.M" }),
+    initialData: { pages: [page([row("head", 3)], "cursor")], pageParams: [null] },
+  });
+  t.mock.method(globalThis, "fetch", async () => {
+    reconcileDisclosures(client, [row("live", 4), row("other", 5, "BBB.M")]);
+    return Response.json(page([row("older", 1)]));
+  });
+  const result = await observer.fetchNextPage();
+  assert.deepEqual(result.data?.pages.map(page => page.data.map(row => row.disclosure_id)), [["live", "head"], ["older"]]);
+  assert.deepEqual(result.data?.pageParams, [null, "cursor"]);
+});
+
+for (const append of [false, true]) {
+  test(`a symbol's live disclosure survives global cache eviction during ${append ? "pagination" : "initial load"}`, async (t) => {
+    const client = new QueryClient();
+    t.after(() => client.clear());
+    const observer = new InfiniteQueryObserver(client, {
+      ...disclosureListOptions({ symbol: "AAA.M", type: "SYMBOL_HALTED" }),
+      initialData: append ? { pages: [page([row("head", 3)], "cursor")], pageParams: [null] } : undefined,
+    });
+    t.mock.method(globalThis, "fetch", async () => {
+      reconcileDisclosures(client, [row("live", 4), row("other-type", 5, "AAA.M", "SYMBOL_RESUMED")]);
+      reconcileDisclosures(client, Array.from({ length: 51 }, (_, i) => row(`other-${i}`, 6 + i, "BBB.M")));
+      return Response.json(append ? page([row("older", 1)]) : page([]));
+    });
+    const result = await (append ? observer.fetchNextPage() : observer.refetch());
+    const live = client.getQueryData<Disclosure[]>(["public-disclosures"])!;
+    assert.equal(live.length, 50);
+    assert.ok(live.every(r => r.symbol === "BBB.M"));
+    assert.deepEqual(result.data?.pages.map(p => p.data.map(r => r.disclosure_id)),
+      append ? [["live", "head"], ["older"]] : [["live"]]);
+    assert.deepEqual(result.data?.pageParams, append ? [null, "cursor"] : [null]);
+  });
+}
+
+test("relisting during an initial read restarts the query before accepting an old cursor", async (t) => {
+  const client = new QueryClient();
+  t.after(() => client.clear());
+  cacheSymbolMetadata(client, metadata(1, 0));
+  let release!: (response: Response) => void;
+  let first: AbortSignal | undefined;
+  t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
+    if (first) return Response.json(page([row("new", 5)]));
+    first = options.signal ?? undefined;
+    return new Promise<Response>(resolve => { release = resolve; });
+  });
+  const observer = new InfiniteQueryObserver(client, disclosureListOptions({ symbol: "AAA.M" }));
+  const off = observer.subscribe(() => {});
+  t.after(off);
+  cacheSymbolMetadata(client, metadata(2, 4));
+  release(Response.json(page([row("old", 3)], "old-cursor")));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(first?.aborted, true);
+  assert.deepEqual(observer.getCurrentResult().data?.pages, [page([row("new", 5)])]);
 });

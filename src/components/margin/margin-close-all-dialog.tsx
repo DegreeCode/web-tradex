@@ -5,7 +5,7 @@ import { Loader2 } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
 import { ScopeNotice } from "@/components/session-access";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import type { MarginClosureAttempt } from "@/lib/margin-close-all";
+import type { MarginClosureSnapshot } from "@/lib/margin-close-all";
 import { outlineStyle } from "./margin-close-all-position";
 import { useMarginCloseAllFlow, type AccountProps, type FlowProps } from "./use-margin-close-all-flow";
 import { preloadable } from "../preloadable";
@@ -33,7 +33,7 @@ export function MarginCloseAllDialog({ accountId, accountName }: { accountId: st
 }
 
 function MarginCloseAllAccounts(props: AccountProps) {
-  const [snapshots, setSnapshots] = useState<Record<string, MarginClosureAttempt[] | null>>({});
+  const [snapshots, setSnapshots] = useState<Record<string, MarginClosureSnapshot | null>>({});
   return (
     <MarginCloseAllFlow
       key={props.accountId}

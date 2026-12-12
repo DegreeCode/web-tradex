@@ -5,11 +5,7 @@ export const MARKET_STATE_CACHE_KEY = "tradex:market-state:v1";
 
 export const GLOBAL_EVENT_KEY = "__GLOBAL__";
 
-/** Symbols are stored with the `.M` suffix; links and events may omit it. */
-export function canonicalSymbol(symbol: string | undefined): string | undefined {
-  const base = symbol?.trim().toUpperCase().replace(/\.M$/, "");
-  return base && /^[A-Z]{1,8}$/.test(base) ? `${base}.M` : undefined;
-}
+export { canonicalSymbol } from "../symbol-input";
 
 export function isMarketState(value: unknown): value is MarketState {
   const state = (value as { state?: unknown } | null)?.state;

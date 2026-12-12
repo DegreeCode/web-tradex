@@ -1,7 +1,7 @@
 import { replaceEqualDeep, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 
 import { metadataFor } from "./metadata/lookup";
-import { readSymbolMetadataCache } from "./symbol-metadata";
+import { readSymbolMetadataCache, type SymbolMetadataCache } from "./symbol-metadata";
 import type { Disclosure, MarketSymbol, Page } from "./types";
 
 type Listing = Pick<MarketSymbol, "symbol" | "listing_sequence" | "listed_at">;
@@ -49,7 +49,9 @@ export function currentDisclosures(
 }
 
 /** Drop previous-listing rows and restart pagination when metadata catches up. */
-export function reconcileDisclosureListings(queryClient: QueryClient, symbols: Listing[]): void {
+export function reconcileDisclosureListings(
+  queryClient: QueryClient, symbols: Listing[], priorCache?: SymbolMetadataCache | null,
+): ReadonlySet<string> {
   let known = listingsByClient.get(queryClient);
   if (!known) {
     known = new Map();
@@ -57,7 +59,9 @@ export function reconcileDisclosureListings(queryClient: QueryClient, symbols: L
   }
   const relisted = new Set<string>();
   for (const symbol of symbols) {
-    const previous = known.get(symbol.symbol);
+    // The first validation can replace persisted metadata before this client
+    // records any listings. Later validations must prefer the live history.
+    const previous = known.get(symbol.symbol) ?? metadataFor(priorCache ?? null, symbol.symbol);
     if (previous && previous.listing_sequence > symbol.listing_sequence) continue;
     if (previous && previous.listing_sequence < symbol.listing_sequence) relisted.add(symbol.symbol);
     known.set(symbol.symbol, symbol);
@@ -69,9 +73,13 @@ export function reconcileDisclosureListings(queryClient: QueryClient, symbols: L
     if (current.length !== live.length) queryClient.setQueryData(["public-disclosures"], current);
   }
   for (const [key, cached] of queryClient.getQueriesData<InfiniteData<Page<Disclosure>>>({ queryKey: ["disclosures"] })) {
-    if (!cached?.pages.length) continue;
     const symbol = key[1] === "all" ? undefined : key[1] as string;
     const changed = symbol ? relisted.has(symbol) : relisted.size > 0;
+    if (!cached?.pages.length) {
+      // An initial request can still return the previous listing's cursor.
+      if (changed) void queryClient.resetQueries({ queryKey: key, exact: true });
+      continue;
+    }
     const pages = cached.pages.map((page) => ({ ...page, data: currentDisclosures(queryClient, page.data, symbol) }));
     if (!changed && pages.every((page, index) => page.data.length === cached.pages[index].data.length)) continue;
 
@@ -83,4 +91,5 @@ export function reconcileDisclosureListings(queryClient: QueryClient, symbols: L
     });
     void queryClient.invalidateQueries({ queryKey: key, exact: true });
   }
+  return relisted;
 }

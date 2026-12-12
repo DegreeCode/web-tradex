@@ -119,9 +119,10 @@ export class SocketHub {
         this.leave(tab, message.channel);
         break;
       case "resubscribe":
-        if (tab.channels.has(message.channel)) {
+        // All tabs can observe the same gap. The first request replaces the
+        // snapshot for everyone, so join that request until a snapshot arrives.
+        if (tab.channels.has(message.channel) && this.live.delete(message.channel)) {
           this.snapshots.delete(message.channel);
-          this.live.delete(message.channel);
           this.publicSocket.resubscribe(message.channel);
         }
         break;

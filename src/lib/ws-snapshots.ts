@@ -91,9 +91,21 @@ export class TickerSnapshot {
 }
 
 function foldTrades(current: unknown, change: unknown): unknown {
-  if (!Array.isArray(current) || !isRow(change) || !Number.isSafeInteger(change.sequence)) return current;
-  if (current.some((row) => isRow(row) && row.sequence === change.sequence)) return current;
-  return [change, ...current].slice(0, TRADE_SNAPSHOT_SIZE);
+  if (!Array.isArray(current) || !isRow(change)) return current;
+  const sequence = change.sequence;
+  if (typeof sequence !== "number" || !Number.isSafeInteger(sequence)) return current;
+  // The transport orders deliveries, including retries. Core's trade snapshot
+  // orders by trade sequence, so a delayed delivery can belong further back.
+  let index = 0;
+  for (const row of current) {
+    if (!isRow(row) || typeof row.sequence !== "number" || row.sequence < sequence) break;
+    if (row.sequence === sequence) return current;
+    index += 1;
+  }
+  if (index >= TRADE_SNAPSHOT_SIZE) return current;
+  const rows = current.slice(0, TRADE_SNAPSHOT_SIZE - 1);
+  rows.splice(index, 0, change);
+  return rows;
 }
 
 function foldDisclosures(current: unknown, change: unknown): unknown {

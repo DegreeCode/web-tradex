@@ -2,6 +2,7 @@
 
 import { useRef } from "react";
 import {
+  infiniteQueryOptions,
   useInfiniteQuery,
   useQueryClient,
   type QueryClient,
@@ -9,10 +10,22 @@ import {
   replaceEqualDeep,
 } from "@tanstack/react-query";
 import { apiPage, buildQuery } from "../api";
+import { createCursorReplay } from "../cursor-replay";
 import { currentDisclosures, mergeDisclosurePage } from "../disclosure-cache";
 import { useSignedIn } from "../session-mode";
 import type { Disclosure, Page } from "../types";
 import { useChannelFrames } from "./socket";
+
+const cursorReplay = createCursorReplay<Page<Disclosure>>();
+const pendingReads = new WeakMap<QueryClient, Set<(rows: Disclosure[]) => void>>();
+
+function mergeDisclosureHead(
+  queryClient: QueryClient, current: InfiniteData<Page<Disclosure>>, rows: Disclosure[], symbol?: string, type?: string,
+): InfiniteData<Page<Disclosure>> {
+  const olderIds = new Set(current.pages.slice(1).flatMap(page => page.data.map(row => row.disclosure_id)));
+  const page = mergeDisclosurePage(queryClient, current.pages[0], rows.filter(row => !olderIds.has(row.disclosure_id)), symbol, type);
+  return page === current.pages[0] ? current : { ...current, pages: [page, ...current.pages.slice(1)] };
+}
 
 export async function loadDisclosurePage(
   queryClient: QueryClient,
@@ -22,29 +35,55 @@ export async function loadDisclosurePage(
   const path = symbol
     ? `/api/v1/market/symbols/${encodeURIComponent(symbol)}/disclosures`
     : "/api/v1/market/disclosures";
+  // The public feed keeps only 50 rows. Retain matching arrivals for this
+  // request even if other symbols push them out before the response arrives.
   const before = new Set(queryClient.getQueryData<Disclosure[]>(["public-disclosures"])?.map(row => row.disclosure_id));
-  const response = await apiPage<Disclosure>(`${path}${buildQuery({ type, limit, cursor })}`, { signal });
+  const received = new Map<string, Disclosure>();
+  const record = (rows: Disclosure[]) => {
+    for (const row of rows) {
+      if (symbol && row.symbol !== symbol || type && row.type !== type || before.has(row.disclosure_id)) continue;
+      received.set(row.disclosure_id, row);
+    }
+  };
+  let reads = pendingReads.get(queryClient);
+  if (!reads) {
+    reads = new Set();
+    pendingReads.set(queryClient, reads);
+  }
+  reads.add(record);
+  let response: Page<Disclosure>;
+  try {
+    response = await apiPage<Disclosure>(`${path}${buildQuery({ type, limit, cursor })}`, { signal });
+  } finally {
+    reads.delete(record);
+    if (!reads.size) pendingReads.delete(queryClient);
+  }
   const page = { ...response, data: currentDisclosures(queryClient, response.data, symbol)
     .map(row => symbol && !row.symbol ? { ...row, symbol } : row) };
-  if (cursor) return page;
-  const live = currentDisclosures(queryClient, queryClient.getQueryData<Disclosure[]>(["public-disclosures"]) ?? [], symbol);
+  const arrivals = currentDisclosures(queryClient, [...received.values()], symbol);
+  if (cursor) {
+    if (arrivals.length) cursorReplay.record(page, data => mergeDisclosureHead(queryClient, data, arrivals, symbol, type));
+    return page;
+  }
   // An empty REST page is authoritative. Only events received during this
   // request can extend it; an old socket snapshot must not fill it back in.
-  return mergeDisclosurePage(queryClient, page,
-    page.data.length ? live : live.filter(row => !before.has(row.disclosure_id)), symbol, type);
+  if (!page.data.length) return mergeDisclosurePage(queryClient, page, arrivals, symbol, type);
+  const live = queryClient.getQueryData<Disclosure[]>(["public-disclosures"]) ?? [];
+  const cached = currentDisclosures(queryClient, live.filter(row => !received.has(row.disclosure_id)), symbol);
+  return mergeDisclosurePage(queryClient, page, [...cached, ...arrivals], symbol, type);
 }
 
-export function useDisclosures(options: { symbol?: string; type?: string; limit?: number; enabled?: boolean } = {}) {
-  const queryClient = useQueryClient();
+type DisclosureOptions = { symbol?: string; type?: string; limit?: number; enabled?: boolean };
+
+export function disclosureListOptions(options: DisclosureOptions) {
   const { symbol, type, limit = 30, enabled = true } = options;
-  const signedIn = useSignedIn();
-  return useInfiniteQuery({
+  return infiniteQueryOptions({
     queryKey: ["disclosures", symbol ?? "all", type ?? "all", limit],
-    queryFn: ({ pageParam, signal }) => loadDisclosurePage(queryClient, { symbol, type, limit, cursor: pageParam, signal }),
+    queryFn: ({ client, pageParam, signal }) => loadDisclosurePage(client, { symbol, type, limit, cursor: pageParam, signal }),
     initialPageParam: null as string | null,
+    structuralSharing: cursorReplay.structuralSharing,
     getNextPageParam: (last) => (last.page.has_more ? last.page.next_cursor : null),
-    // Disclosures are left out of guest browsing.
-    enabled: enabled && signedIn,
+    enabled,
     staleTime: Infinity,
     refetchInterval: false,
     // Relisting invalidates inactive lists, which reload on their next visit.
@@ -54,9 +93,15 @@ export function useDisclosures(options: { symbol?: string; type?: string; limit?
   });
 }
 
+export function useDisclosures(options: DisclosureOptions = {}) {
+  const signedIn = useSignedIn();
+  return useInfiniteQuery(disclosureListOptions({ ...options, enabled: signedIn && options.enabled !== false }));
+}
+
 export function reconcileDisclosures(queryClient: QueryClient, incoming: Disclosure[], snapshot = false) {
   // Global market-state frames have no disclosure identity and are handled separately.
   const rows = currentDisclosures(queryClient, incoming.filter((row) => row.disclosure_id && row.occurred_at));
+  pendingReads.get(queryClient)?.forEach(record => record(rows));
   const old = queryClient.getQueryData<Disclosure[]>(["public-disclosures"]);
   const live = mergeDisclosurePage(queryClient, { data: [], page: { has_more: false, next_cursor: null } },
     [...(snapshot ? [] : currentDisclosures(queryClient, old ?? [])), ...rows]).data.slice(0, 50);
@@ -73,13 +118,9 @@ export function reconcileDisclosures(queryClient: QueryClient, incoming: Disclos
     const invalidated = queryClient.getQueryState(key)?.isInvalidated;
     const symbol = key[1] === "all" ? undefined : key[1] as string;
     const type = key[2] === "all" ? undefined : key[2] as string;
-    const olderIds = new Set(current.pages.slice(1).flatMap((page) => page.data.map((row) => row.disclosure_id)));
-    const page = mergeDisclosurePage(queryClient, current.pages[0], rows.filter((row) => !olderIds.has(row.disclosure_id)), symbol, type);
-    if (page === current.pages[0]) continue;
-    queryClient.setQueryData(key, {
-      ...current,
-      pages: [page, ...current.pages.slice(1)],
-    });
+    const merged = mergeDisclosureHead(queryClient, current, rows, symbol, type);
+    if (merged === current) continue;
+    queryClient.setQueryData(key, merged);
     // A partial live update cannot satisfy a requested full REST refresh.
     if (invalidated) void queryClient.invalidateQueries({ queryKey: key, exact: true, refetchType: "none" });
   }

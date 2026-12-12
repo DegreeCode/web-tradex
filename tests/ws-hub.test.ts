@@ -277,6 +277,21 @@ test("a tab can request a fresh snapshot only for a channel it owns", () => {
   assert.equal(framesOf(second.take()).length, 1);
 });
 
+test("tabs reporting the same trade gap share one snapshot request until it arrives", () => {
+  const { publicSocket, tab } = setup();
+  const channel = "trades:AAA.M";
+  const tabs = [tab(), tab()];
+  for (const port of tabs) port.deliver({ op: "subscribe", channel });
+  for (const seq of [1, 2]) {
+    publicSocket.emit({ type: "snapshot", stream: channel, seq, version: seq, data: [] });
+    for (const port of tabs) {
+      assert.equal(framesOf(port.take()).length, 1);
+      port.deliver({ op: "resubscribe", channel });
+    }
+    assert.equal(publicSocket.resubscribed.length, seq);
+  }
+});
+
 test("private messages carry their connection generation and old auth failures are ignored", () => {
   const { privateSocket, tab } = setup();
   const holder = tab();

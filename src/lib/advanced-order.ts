@@ -6,7 +6,7 @@ import {
   normalizeDecimalInput,
   ppmFromPercent,
 } from "./format";
-import { ApiError } from "./api";
+import { isDefinitiveMutationFailure } from "./api";
 import type {
   OrderAmendment,
   Order,
@@ -39,10 +39,7 @@ export function createOrderRetry<T>() {
     },
     success,
     failure(body: T, error: unknown) {
-      if (
-        error instanceof ApiError && error.status >= 400 && error.status < 500 &&
-        error.code !== "IDEMPOTENCY_IN_PROGRESS" && error.code !== "IDEMPOTENCY_KEY_REUSED"
-      ) success(body);
+      if (isDefinitiveMutationFailure(error)) success(body);
     },
   };
 }

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { uppercaseSymbolInput } from "../src/lib/symbol-input";
 import { QueryClient, QueryClientProvider, InfiniteQueryObserver, QueryObserver } from "@tanstack/react-query";
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
@@ -30,8 +31,10 @@ function renderHook<T>(client: QueryClient, hook: () => T): T {
 
 test("market symbols match backend casing, suffix and base validation", () => {
   for (const input of ["abc", " abc.m ", "ABC.M", "AbC.M"]) assert.equal(canonicalSymbol(input), "ABC.M");
+  assert.equal(uppercaseSymbolInput("abc.m"), "ABC.M");
+  assert.equal(uppercaseSymbolInput("teſt.ß"), "TEſT.ß");
   assert.equal(canonicalSymbol("abcdefgh"), "ABCDEFGH.M");
-  for (const input of [undefined, "", " ", "abcdefghi", "AB1", "A.M.M", "../ABC", "A B", "한글", ".M"]) {
+  for (const input of [undefined, "", " ", "abcdefghi", "AB1", "A.M.M", "../ABC", "A B", "한글", ".M", "teſt", "ı.M", "ß"]) {
     assert.equal(canonicalSymbol(input), undefined, String(input));
   }
 });

@@ -40,6 +40,41 @@ test("a lost market-order response keeps the HTTP body and idempotency key after
   assert.equal(JSON.parse(requests[2].body as string).slippage_reference_price, "101");
 });
 
+test("a refused retry cannot turn a lost order into a new order at the current price", async (t) => {
+  t.after(clearIdempotencyKeys);
+  const retry = createOrderRetry<{ price: string }>();
+  const wire: { key: string; body: unknown }[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
+    wire.push({ key: (options.headers as Record<string, string>)["Idempotency-Key"], body: options.body });
+    switch (wire.length) {
+      case 1: throw new TypeError("response lost after execution");
+      case 2: return Response.json({ error: { code: "RATE_LIMITED" } }, { status: 429, headers: { "Retry-After": "3" } });
+      case 3: return Response.json({ error: { code: "STEP_UP_REQUIRED" } }, { status: 403 });
+      default: return Response.json({ data: { order_id: "ord_a" } });
+    }
+  });
+  async function submit(price: string) {
+    const body = retry.prepare("same form", () => ({ price }));
+    try {
+      const result = await postIdempotentData("/api/v1/orders", body);
+      retry.success(body);
+      return result;
+    } catch (error) {
+      retry.failure(body, error);
+      throw error;
+    }
+  }
+  await assert.rejects(submit("100"), { code: "NETWORK_ERROR" });
+  await assert.rejects(submit("101"), { status: 429, code: "RATE_LIMITED", retryAfterMs: 3000 });
+  await assert.rejects(submit("102"), { status: 403, code: "STEP_UP_REQUIRED" });
+  assert.deepEqual(await submit("103"), { order_id: "ord_a" });
+  assert.ok(wire[0].key);
+  assert.deepEqual(wire, Array(4).fill(wire[0]));
+  await submit("104");
+  assert.notEqual(wire[4].key, wire[0].key);
+  assert.equal(wire[4].body, '{"price":"104"}');
+});
+
 for (const error of [
   new TypeError("lost response"),
   new ApiError(0, "NETWORK_ERROR", "offline"),

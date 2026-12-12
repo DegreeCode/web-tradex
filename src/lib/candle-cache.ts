@@ -6,7 +6,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { clearTradePriceOverlay } from "./market/state";
 
 import {
-  advanceCandlePage, applyTradeToCandlePage, isCandleInterval,
+  advanceCandlePage, applyTradeToCandlePage, applySnapshotTrades, isCandleInterval,
   CANDLE_CLOCK_GRACE_MS, candleClockTimestamp, compareTradeTimestamps, type BufferedCandleTrade,
   nextCandleBucketTimestamp, replaceCandlePageData, type CandlePage,
 } from "./candle-data";
@@ -33,7 +33,7 @@ const runtimeConsumers = new Map<string, number>();
 
 /** A symbol's replay history only lives while its trade stream is mounted. */
 export function retainCandleRuntime(symbol: string): () => void {
-  const runtime = candleRuntime(symbol);
+  candleRuntime(symbol);
   runtimeConsumers.set(symbol, (runtimeConsumers.get(symbol) ?? 0) + 1);
   let released = false;
   return () => {
@@ -45,11 +45,9 @@ export function retainCandleRuntime(symbol: string): () => void {
       return;
     }
     runtimeConsumers.delete(symbol);
-    if (candleTradeRuntimes.get(symbol) === runtime) {
-      candleTradeRuntimes.delete(symbol);
-      // Further ticker updates must not be masked by the last trade of a closed chart.
-      clearTradePriceOverlay(symbol);
-    }
+    // A relisting can replace the runtime while the chart stays mounted.
+    candleTradeRuntimes.delete(symbol);
+    clearTradePriceOverlay(symbol);
   };
 }
 
@@ -142,6 +140,7 @@ export function reconcileCandleTradeSnapshot(
   snapshotLimit: number,
   runtime: CandleTradeRuntime,
 ): void {
+  if (!trades.length) return;
   const sorted = [...trades].sort((a, b) => a.sequence - b.sequence);
   const latest = sorted.reduce<string | undefined>((latest, trade) =>
     !latest || compareTradeTimestamps(trade.timestamp, latest) > 0 ? trade.timestamp : latest, undefined);
@@ -165,18 +164,14 @@ export function reconcileCandleTradeSnapshot(
       }
       continue;
     }
-    if (!reconcileIdle || !page?.syncedThrough || !sorted.length) continue;
+    if (!reconcileIdle || !page?.syncedThrough) continue;
     if (sorted.length >= snapshotLimit && compareTradeTimestamps(sorted[0].timestamp, page.syncedThrough) > 0) {
       needsRecovery = true;
       continue;
     }
-    let next = page;
-    for (const trade of sorted) {
-      const applied = applyTradeToCandlePage(next, key[2], Number(key[3]), trade);
-      if (!applied.data) { needsRecovery = true; break; }
-      next = replaceCandlePageData(next, applied.data);
-    }
-    if (next !== page) queryClient.setQueryData(key, next);
+    const result = applySnapshotTrades(page, key[2], sorted);
+    if (result.needsRecovery) needsRecovery = true;
+    if (result.next !== page) queryClient.setQueryData(key, result.next);
   }
   if (needsRecovery) requestCandleRecovery(queryClient, symbol, runtime);
 }

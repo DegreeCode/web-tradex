@@ -9,11 +9,11 @@ import { ErrorBlock, LoadingBlock, PageHeader, Surface } from "@/components/prim
 import { useAccountLabels } from "@/components/account-labels";
 import { defaultAccountId as pickDefaultAccount, singleAccountHeading } from "@/lib/accounts";
 import { Segmented } from "@/components/segmented";
-import { addDecimal, fmtCredit } from "@/lib/format";
+import { fmtCredit } from "@/lib/format";
 import { useAccounts } from "@/lib/hooks/accounts";
 import { MarginCreateForm } from "@/components/margin/margin-create-form";
 import { MarginPositionsList } from "@/components/margin/margin-positions-list";
-import { isActiveMarginPosition, useMarginPositions, type MarginPosition } from "@/lib/margin";
+import { summarizeMarginPositions, useMarginPositions } from "@/lib/margin";
 
 type MobileTab = "POSITIONS" | "CREATE";
 
@@ -45,31 +45,14 @@ function MarginContent() {
     poll: !detailOpen,
   });
 
-  const positions = useMemo(() => {
-    return (
-      positionsQuery.data?.pages.flatMap((page) => page.positions) ?? ([] as MarginPosition[])
-    );
-  }, [positionsQuery.data]);
+  const { positions, partial, openCount, totalCollateral, totalEquity, totalDebt } = useMemo(
+    () => summarizeMarginPositions(positionsQuery.data?.pages ?? []),
+    [positionsQuery.data],
+  );
 
   const eligibility = positionsQuery.data?.pages[0]?.eligibility;
 
   const selectedAccount = accounts.find((a) => a.account_id === effectiveAccountId);
-
-  // Aggregated margin stats for the selected account
-  const { openCount, totalCollateral, totalEquity, totalDebt } = useMemo(() => {
-    let openCount = 0;
-    let totalCollateral = "0";
-    let totalEquity = "0";
-    let totalDebt = "0";
-    for (const position of positions) {
-      if (!isActiveMarginPosition(position.status)) continue;
-      openCount += 1;
-      totalCollateral = addDecimal(totalCollateral, position.collateral ?? "0");
-      totalEquity = addDecimal(totalEquity, position.equity ?? "0");
-      totalDebt = addDecimal(totalDebt, position.debt_value ?? "0");
-    }
-    return { openCount, totalCollateral, totalEquity, totalDebt };
-  }, [positions]);
 
   const positionsPending = !positionsQuery.data && (accountsQuery.isPending || (Boolean(effectiveAccountId) && positionsQuery.isPending));
   const positionsUnavailable = accountsQuery.isError || positionsQuery.isError;
@@ -134,11 +117,16 @@ function MarginContent() {
           ) : null}
         </div>
 
+        {partial ? (
+          <p className="text-[13px] text-app-gray-600">
+            불러온 최근 {positions.length}건 기준이에요. 이전 포지션을 더 불러오면 보유 수와 금액에 반영돼요.
+          </p>
+        ) : null}
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <Stat label="보유 포지션" value={statsReady ? `${openCount}개` : "—"} />
-          <Stat label="담보 합계" value={statsReady ? fmtCredit(totalCollateral, 2) : "—"} unit="Credit" />
-          <Stat label="자기자본 합계" value={statsReady ? fmtCredit(totalEquity, 2) : "—"} unit="Credit" />
-          <Stat label="부채 합계" value={statsReady ? fmtCredit(totalDebt, 2) : "—"} unit="Credit" />
+          <Stat label={partial ? "담보 소계" : "담보 합계"} value={statsReady ? fmtCredit(totalCollateral, 2) : "—"} unit="Credit" />
+          <Stat label={partial ? "자기자본 소계" : "자기자본 합계"} value={statsReady ? fmtCredit(totalEquity, 2) : "—"} unit="Credit" />
+          <Stat label={partial ? "부채 소계" : "부채 합계"} value={statsReady ? fmtCredit(totalDebt, 2) : "—"} unit="Credit" />
         </div>
       </Surface>
 
@@ -149,7 +137,7 @@ function MarginContent() {
         onChange={setMobileTab}
         className="lg:hidden"
         options={[
-          { value: "POSITIONS", label: statsReady && openCount > 0 ? `내 포지션 ${openCount}` : "내 포지션" },
+          { value: "POSITIONS", label: statsReady && !partial && openCount > 0 ? `내 포지션 ${openCount}` : "내 포지션" },
           { value: "CREATE", label: "새 포지션 열기" },
         ]}
       />

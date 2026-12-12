@@ -87,3 +87,21 @@ test("inquiry.opened refreshes inquiry lists and details through both private de
 });
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("additional fills in a trade batch refresh balances and orders without replaying read actions", (t) => {
+  const client = new QueryClient();
+  t.after(() => client.clear());
+  const keys = ["orders", "my-trades", "portfolio", "accounts", "nav", "nav-history", "realized-pnl"];
+  const notice: Notification = {
+    notification_id: "ntf_trade", kind: "USER", title: "Trade executed", body: "AAA.M: 2 trade(s) executed",
+    created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00.500Z",
+    read: false, version: 2, pinned: false, expires_at: null,
+  };
+  for (const read of [false, true]) {
+    for (const key of keys) client.setQueryData([key, "account"], {});
+    applyPrivateStreamFrame(client, {
+      type: "update", stream: "notification.updated", seq: read ? 3 : 2, version: 1, data: { data: { ...notice, read } },
+    });
+    for (const key of keys) assert.equal(client.getQueryState([key, "account"])?.isInvalidated, !read, key);
+  }
+});

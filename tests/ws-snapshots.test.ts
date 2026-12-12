@@ -28,6 +28,19 @@ test("trades keep the newest 50, newest first, without repeats", () => {
   assert.equal(rows.at(-1)?.sequence, 2);
 });
 
+test("a delayed trade cannot displace a newer one from a late tab's snapshot", () => {
+  const trades = Array.from({ length: 50 }, (_, index) => ({ sequence: 100 - index }));
+  const channel = "trades:AAA.M";
+  let frame = foldSnapshot(snapshot(channel, trades), update(channel, { sequence: 1 }, 2));
+  assert.deepEqual(frame.data, trades);
+  assert.equal(frame.seq, 2, "transport versions advance even when the trade is out of range");
+
+  frame = foldSnapshot(frame, update(channel, { sequence: 102 }, 3));
+  frame = foldSnapshot(frame, update(channel, { sequence: 101 }, 4));
+  assert.deepEqual(frame.data, Array.from({ length: 50 }, (_, index) => ({ sequence: 102 - index })));
+  assert.equal(trades[0].sequence, 100, "earlier snapshots remain unchanged");
+});
+
 test("disclosures merge by id in time order and skip rows without identity", () => {
   let frame = snapshot("disclosures", [
     { disclosure_id: "d2", occurred_at: "2026-10-02T02:00:00Z" },

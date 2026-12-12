@@ -12,7 +12,7 @@ import {
   lastTradingEventTimestamps,
   readMarketStateCache,
 } from "../src/lib/market-cache";
-import { clearSymbolMetadataCache } from "../src/lib/symbol-metadata";
+import { clearSymbolMetadataCache, readSymbolMetadataCache } from "../src/lib/symbol-metadata";
 import type { MarketSymbol, MarketState, Instrument, Notification } from "../src/lib/types";
 
 // Setup browser storage mock for Node environment
@@ -444,4 +444,73 @@ test("listing and metadata responses immediately update cached symbols and appro
   cacheSymbolMetadata(client, listed);
   assert.equal(client.getQueryData<Instrument[]>(["instruments"])?.find((row) => row.symbol === "NEW.M")?.icon_url, updated.icon_url);
   client.clear();
+});
+
+test("a slow batch cannot roll back a newer halt with the same symbol version", async (t) => {
+  const client = new QueryClient();
+  const symbol = createSampleSymbol("LAG.M");
+  seedSymbolMetadataCache([symbol]);
+  client.setQueryData(["instrument", symbol.symbol], symbol);
+  t.after(() => { client.clear(); clearSymbolMetadataCache(); lastTradingEventTimestamps.clear(); });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: [symbol] }));
+  applyTradingNotification(client, {
+    title: "SYMBOL_HALTED", body: "LAG.M SYMBOL_HALTED: 긴급 점검", created_at: "2026-09-16T12:00:00Z",
+  } as Notification);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(readSymbolMetadataCache()?.symbols[0].state, "HALTED");
+  assert.equal(client.getQueryData<Instrument>(["instrument", symbol.symbol])?.state, "HALTED");
+});
+
+test("a delayed halt notice cannot replace the authoritative halt time of the same version", async (t) => {
+  const client = new QueryClient();
+  const symbol = {
+    ...createSampleSymbol("TIME.M", "HALTED"), version: "2",
+    updated_at: "2026-09-16T11:55:00Z", halted_at: "2026-09-16T11:55:00Z",
+    halted_until: "2026-09-16T13:00:00Z",
+  };
+  seedSymbolMetadataCache([symbol]);
+  client.setQueryData(["instrument", symbol.symbol], symbol);
+  t.after(() => { client.clear(); clearSymbolMetadataCache(); lastTradingEventTimestamps.clear(); });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: [symbol] }));
+  const created_at = "2026-09-16T12:00:00Z";
+  applyTradingNotification(client, {
+    title: "SYMBOL_HALTED", body: "TIME.M SYMBOL_HALTED: 긴급 점검", created_at,
+  } as Notification);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(readSymbolMetadataCache()?.symbols[0], symbol);
+  assert.equal(client.getQueryData<Instrument>(["instrument", symbol.symbol])?.halted_at, symbol.halted_at);
+  assert.equal(lastTradingEventTimestamps.get(symbol.symbol), Date.parse(created_at));
+});
+
+test("missing-symbol recovery applies halt deadlines, clears them on resume and keeps newer events", async (t) => {
+  const client = new QueryClient();
+  const symbol = createSampleSymbol("LATE.M", "HALTED");
+  seedSymbolMetadataCache([]);
+  t.after(() => { client.clear(); clearSymbolMetadataCache(); lastTradingEventTimestamps.clear(); });
+  let finish!: (response: Response) => void;
+  const fetch = t.mock.method(globalThis, "fetch", () => new Promise<Response>(resolve => { finish = resolve; }));
+  const until = "2026-09-16T15:00:00Z";
+  const event = (state: string, version: string, created_at: string) => applyTradingNotification(client, {
+    title: "Notice", body: "", created_at, payload: { symbol: symbol.symbol, state, version, halted_until: until },
+  } as Notification & { payload: unknown });
+  const complete = async () => {
+    finish(Response.json({ data: [symbol] }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    return readSymbolMetadataCache()!.symbols[0];
+  };
+  event("TRADING", "3", "2026-09-16T12:10:00Z");
+  event("HALTED", "2", "2026-09-16T12:00:00Z");
+  const resumed = await complete();
+  assert.equal(fetch.mock.callCount(), 1, "overlapping notifications share the batch");
+  assert.deepEqual([resumed.state, resumed.halt_reason, resumed.halted_at, resumed.halted_until],
+    ["TRADING", null, null, null]);
+  seedSymbolMetadataCache([]);
+  event("HALTED", "4", "2026-09-16T12:20:00Z");
+  const halted = await complete();
+  assert.equal(halted.halted_until, until);
+  assert.equal(halted.version, "4");
+  seedSymbolMetadataCache([]);
+  event("TRADING", "3", "2026-09-16T12:10:00Z");
+  cacheSymbolMetadata(client, halted);
+  assert.deepEqual(await complete(), halted);
 });

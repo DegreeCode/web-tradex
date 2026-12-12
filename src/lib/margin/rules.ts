@@ -1,4 +1,4 @@
-import type { MarginEligibility, MarginSide, MarginPosition, MarginStatus } from "./contracts";
+import type { MarginEligibility, MarginSide, MarginPosition, MarginPositionsData, MarginStatus } from "./contracts";
 import {
   isPositiveDecimal,
   compareDecimal,
@@ -148,4 +148,25 @@ const ACTIVE_MARGIN_STATUSES = new Set<MarginStatus>(["OPEN", "LIQUIDATING", "CU
 /** Whether a position is still held (not yet closed, liquidated or settled). */
 export function isActiveMarginPosition(status: MarginStatus): boolean {
   return ACTIVE_MARGIN_STATUSES.has(status);
+}
+
+/** Pages are newest first, so even an all-closed page may precede older holdings. */
+export function summarizeMarginPositions(pages: Pick<MarginPositionsData, "positions" | "page">[]) {
+  const positions: MarginPosition[] = [];
+  let openCount = 0;
+  let totalCollateral = "0";
+  let totalEquity = "0";
+  let totalDebt = "0";
+  for (const page of pages) {
+    for (const position of page.positions) {
+      positions.push(position);
+      if (!isActiveMarginPosition(position.status)) continue;
+      openCount++;
+      totalCollateral = addDecimal(totalCollateral, position.collateral ?? "0");
+      totalEquity = addDecimal(totalEquity, position.equity ?? "0");
+      totalDebt = addDecimal(totalDebt, position.debt_value ?? "0");
+    }
+  }
+  const partial = pages.at(-1)?.page?.has_more === true;
+  return { positions, partial, openCount, totalCollateral, totalEquity, totalDebt };
 }

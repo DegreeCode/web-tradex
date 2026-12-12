@@ -1,6 +1,6 @@
 "use client";
 
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { infiniteQueryOptions, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiData, buildQuery, postData } from "../api";
 import {
   isNotification,
@@ -9,17 +9,16 @@ import {
   markNotificationsReadInCaches,
   notificationIdsInCaches,
   notificationCacheNeedsRefresh,
+  shareNotificationPages,
   updateNotificationCaches,
 } from "../notification-cache";
 import type { Notification } from "../types";
 
-export function useNotifications(options: { unread?: boolean; limit?: number } = {}) {
-  const queryClient = useQueryClient();
-  const { unread = false, limit = 30 } = options;
-  const notifications = useInfiniteQuery({
+export function notificationListOptions(unread: boolean, limit: number) {
+  return infiniteQueryOptions({
     queryKey: ["notifications", "list", unread ? "unread" : "all", limit],
-    queryFn: ({ pageParam, signal, queryKey }) =>
-      loadNotificationPage(queryClient,
+    queryFn: ({ client, pageParam, signal, queryKey }) =>
+      loadNotificationPage(client,
         `/api/v1/notifications${buildQuery({
           sort: "pinned",
           unread: unread ? "true" : undefined,
@@ -29,12 +28,18 @@ export function useNotifications(options: { unread?: boolean; limit?: number } =
         { unreadOnly: unread, cursor: pageParam, signal, queryKey },
       ),
     initialPageParam: null as string | null,
-    getNextPageParam: (last) => (last.page.has_more ? last.page.next_cursor : null),
+    structuralSharing: shareNotificationPages,
+    getNextPageParam: (last) => (last.page.has_more && !notificationCacheNeedsRefresh(last) ? last.page.next_cursor : null),
     staleTime: Infinity,
     refetchOnMount: true,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
+}
+
+export function useNotifications(options: { unread?: boolean; limit?: number } = {}) {
+  const { unread = false, limit = 30 } = options;
+  const notifications = useInfiniteQuery(notificationListOptions(unread, limit));
   return {
     ...notifications,
     hasNextPage: notifications.hasNextPage || notificationCacheNeedsRefresh(notifications.data),
@@ -76,8 +81,16 @@ export function useMarkNotificationsRead() {
       postData<{ read_count: number }>("/api/v1/notifications/read-batch", {
         notification_ids: notificationIds,
       }),
-    onSuccess: (_result, notificationIds) =>
-      markNotificationsReadInCaches(queryClient, new Set(notificationIds)),
+    onMutate: (ids) => notificationIdsInCaches(queryClient, new Set(ids)),
+    onSuccess: (_result, ids, versions) => {
+      markNotificationsReadInCaches(queryClient, versions ?? new Set(ids));
+      // The count-only response cannot identify which version the server
+      // captured if an edit raced the request.
+      const current = notificationIdsInCaches(queryClient, new Set(ids));
+      if (versions && ids.some(id => (current.get(id) ?? 0) > (versions.get(id) ?? 0))) {
+        void queryClient.invalidateQueries({ queryKey: ["notifications"] });
+      }
+    },
   });
 }
 

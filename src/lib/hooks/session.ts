@@ -2,6 +2,7 @@
 
 import { infiniteQueryOptions, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { advanceSessionGeneration, apiData, buildQuery, clearIdempotencyKeys, csrfToken, deleteData, postData } from "../api";
+import { clearNotificationReads } from "../notification-cache";
 import { broadcastSessionRefresh } from "../session-sync";
 import { setSignedIn } from "../session-mode";
 import { updatePreferences } from "../preferences";
@@ -118,6 +119,7 @@ export function useRotateRecoveryKeys() {
 export async function clearSessionCache(queryClient: QueryClient): Promise<void> {
   const notMe = (query: { queryKey: readonly unknown[] }) => query.queryKey[0] !== "me";
   closeSocket("private");
+  clearNotificationReads(queryClient);
   clearIdempotencyKeys();
   await queryClient.cancelQueries({ predicate: notMe });
   queryClient.removeQueries({ predicate: notMe });
@@ -127,6 +129,7 @@ export async function clearSessionCache(queryClient: QueryClient): Promise<void>
 /** Reset existing observers when the browser switches directly to another account. */
 export function resetSessionCache(queryClient: QueryClient): Promise<void> {
   closeSocket("private");
+  clearNotificationReads(queryClient);
   clearIdempotencyKeys();
   queryClient.getMutationCache().clear();
   return queryClient.resetQueries({ predicate: (query) => query.queryKey[0] !== "me" });

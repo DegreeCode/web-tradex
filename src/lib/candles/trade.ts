@@ -66,6 +66,18 @@ export function applyTradeToCandlePage(
   return reduceTrade(page, interval, trade, count, false);
 }
 
+/** A snapshot publishes once. After the first copy, only this batch owns the
+ * pending window, so subsequent trades can replace its rows in place. */
+export function applySnapshotTrades(page: CandlePage, interval: CandleInterval, trades: PublicTrade[]) {
+  let next = page;
+  for (const trade of trades) {
+    const applied = reduceTrade(next, interval, trade, undefined, next.data !== page.data);
+    if (!applied.data) return { next, needsRecovery: true };
+    if (applied.data !== next.data) next = replaceCandlePageData(next, applied.data);
+  }
+  return { next, needsRecovery: false };
+}
+
 /** Reconciliation owns the unpublished live array. Cache-owned row objects stay immutable. */
 export function replayBufferedTrade(page: CandlePage, interval: CandleInterval, trade: BufferedCandleTrade): CandlePage {
   const applied = reduceTrade(page, interval, trade, trade.candleTradeCount, true);

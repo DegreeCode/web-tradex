@@ -41,6 +41,77 @@ test("a batch read updates every cached list without refetching complete pages",
   assert.equal(client.getQueryState(["notifications", "unread"])?.isInvalidated, false);
 });
 
+test("a live update or local read cannot satisfy a pending full notification refresh", async (t) => {
+  const client = seed(false);
+  t.after(() => client.clear());
+  const key = ["notifications", "list", "all", 30];
+  await client.invalidateQueries({ queryKey: ["notifications"], refetchType: "none" });
+  updateNotificationCaches(client, notification(4));
+  assert.equal(client.getQueryState(key)?.isInvalidated, true);
+  assert.equal(client.getQueryState(["notifications", "unread"])?.isInvalidated, true);
+  markNotificationsReadInCaches(client, new Set(["ntf_4"]));
+  assert.equal(client.getQueryState(key)?.isInvalidated, true);
+  assert.equal(client.getQueryState(["notifications", "unread"])?.isInvalidated, true);
+  assert.equal(client.getQueryData<InfiniteData<Page<Notification>>>(key)?.pages[0].data[0].read, true);
+});
+
+test("a delayed unread frame cannot restore a read version, but a new version becomes unread", (t) => {
+  const client = seed(false);
+  t.after(() => client.clear());
+  const all = ["notifications", "list", "all", 30];
+  const badge = ["notifications", "unread"];
+  updateNotificationCaches(client, notification(2));
+  assert.equal(client.getQueryData<InfiniteData<Page<Notification>>>(all)?.pages[0].data[1].read, true);
+  assert.deepEqual(client.getQueryData<Page<Notification>>(badge)?.data.map(row => row.notification_id), ["ntf_3", "ntf_1"]);
+  updateNotificationCaches(client, { ...notification(2), version: 2 });
+  assert.deepEqual(client.getQueryData<Page<Notification>>(badge)?.data.map(row => row.notification_id), ["ntf_3", "ntf_2", "ntf_1"]);
+});
+
+for (const source of ["batch", "frame"]) {
+  test(`a badge-only ${source} read suppresses delayed versions until a new edit or session`, async (t) => {
+    const { clearSessionCache, resetSessionCache } = await import("../src/lib/hooks/session");
+    const client = new QueryClient();
+    t.after(() => client.clear());
+    const key = ["notifications", "unread"];
+    const current = { ...notification(5), version: 3 };
+    client.setQueryData(key, page([current]));
+    if (source === "batch") markNotificationsReadInCaches(client, new Set([current.notification_id]));
+    else updateNotificationCaches(client, { ...current, read: true });
+    updateNotificationCaches(client, notification(5));
+    updateNotificationCaches(client, current);
+    assert.deepEqual(client.getQueryData(key), page([]));
+    const next = { ...current, version: 4 };
+    updateNotificationCaches(client, next);
+    assert.deepEqual(client.getQueryData(key), page([next]));
+    await (source === "batch" ? clearSessionCache(client) : resetSessionCache(client));
+    client.setQueryData(key, page([]));
+    updateNotificationCaches(client, current);
+    assert.deepEqual(client.getQueryData(key), page([current]));
+  });
+
+  test(`a ${source} read during the first unread request survives a delayed frame`, async (t) => {
+    const client = new QueryClient();
+    t.after(() => client.clear());
+    const current = { ...notification(5), version: 3 };
+    let respond!: (response: Response) => void;
+    t.mock.method(globalThis, "fetch", () => new Promise<Response>(resolve => { respond = resolve; }));
+    const pending = loadNotificationPage(client, "/api/v1/notifications", { unreadOnly: true });
+    if (source === "batch") markNotificationsReadInCaches(client, new Set([current.notification_id]));
+    else updateNotificationCaches(client, { ...current, read: true });
+    updateNotificationCaches(client, current);
+    respond(Response.json(page([current])));
+    const result = await pending;
+    assert.deepEqual(result, page([]));
+    const key = ["notifications", "unread"];
+    client.setQueryData(key, result);
+    updateNotificationCaches(client, current);
+    assert.deepEqual(client.getQueryData(key), page([]));
+    const next = { ...current, version: 4 };
+    updateNotificationCaches(client, next);
+    assert.deepEqual(client.getQueryData(key), page([next]));
+  });
+}
+
 test("a truncated unread badge page is refreshed after a partial read", () => {
   const client = seed(true);
   markNotificationsReadInCaches(client, new Set(["ntf_3"]));
@@ -94,6 +165,19 @@ test("a slow first REST page preserves new notifications and read actions receiv
   assert.deepEqual((await unread).data.map((row) => row.notification_id), ["ntf_4"]);
 });
 
+test("reads free their slots before live arrivals are applied to an in-flight unread page", async (t) => {
+  const client = new QueryClient();
+  t.after(() => client.clear());
+  let respond!: (response: Response) => void;
+  t.mock.method(globalThis, "fetch", () => new Promise<Response>(resolve => { respond = resolve; }));
+  const pending = loadNotificationPage(client, "/api/v1/notifications?limit=2", { unreadOnly: true });
+  updateNotificationCaches(client, notification(4, true));
+  markNotificationsReadInCaches(client, new Set(["ntf_3"]));
+  updateNotificationCaches(client, notification(5));
+  respond(Response.json(page([notification(3), notification(2)])));
+  assert.deepEqual(await pending, page([notification(5), notification(2)]));
+});
+
 test("a cursor page applies edits without inserting live arrivals that belong at the list head", async (t) => {
   const client = new QueryClient();
   let respond!: (response: Response) => void;
@@ -140,6 +224,15 @@ test("a read-all snapshot preserves notifications that arrive after the request 
   markNotificationsReadInCaches(client, ids);
   assert.deepEqual(client.getQueryData<Page<Notification>>(["notifications", "unread"])?.data.map((row) => row.notification_id), ["ntf_4"]);
   client.clear();
+});
+
+test("a read snapshot preserves newer versions of the same notification", (t) => {
+  const client = seed(false);
+  t.after(() => client.clear());
+  const ids = notificationIdsInCaches(client);
+  updateNotificationCaches(client, { ...notification(3), version: 2 });
+  markNotificationsReadInCaches(client, ids);
+  assert.deepEqual(client.getQueryData<Page<Notification>>(["notifications", "unread"])?.data.map(row => row.notification_id), ["ntf_3"]);
 });
 
 

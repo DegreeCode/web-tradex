@@ -13,6 +13,6 @@ export {
   appendCandleHistoryWithGaps,
   advanceCandlePage,
 } from "./candles/window";
-export { compareTradeTimestamps, applyTradeToCandlePage } from "./candles/trade";
+export { compareTradeTimestamps, applyTradeToCandlePage, applySnapshotTrades } from "./candles/trade";
 export type { BufferedCandleTrade } from "./candles/trade";
 export { candleSnapshotTo, candleSnapshotFrom, reconcileCandleSnapshot } from "./candles/reconcile";

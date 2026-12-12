@@ -149,6 +149,33 @@ test("a tab the worker forgot re-introduces everything it holds and reconciles",
   }
 });
 
+test("a frozen tab coalesces resync replies and clears the abandoned ping deadline", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  const { client, ports, port, welcome } = setup();
+  try {
+    client.socket("public").subscribe("tickers");
+    client.socket("private").retain();
+    welcome();
+    const events = watch(client.socket("public"));
+    t.mock.timers.tick(HEARTBEAT_MS);
+    port().take();
+    // The worker can receive both visibility and ping before the first hello
+    // reaches it. It replies to both with resync, never pong.
+    port().deliver({ type: "resync" });
+    port().deliver({ type: "resync" });
+    assert.deepEqual(ops(port().take()), ["hello", "subscribe", "retain"]);
+    assert.deepEqual(events, ["status:closed", "gap:public"]);
+    welcome();
+    t.mock.timers.tick(HEARTBEAT_MS);
+    t.mock.timers.tick(HEARTBEAT_MS);
+    assert.equal(ports.length, 1, "the pre-resync ping cannot retire the new connection");
+    port().deliver({ type: "resync" });
+    assert.equal(events.filter(event => event === "gap:public").length, 2);
+  } finally {
+    client.dispose();
+  }
+});
+
 test("a worker that fails to start leaves this tab on its own connections", async () => {
   let expired = 0;
   const { client, port, errorHandlers, direct } = setup({ onSessionExpired: () => { expired += 1; } });

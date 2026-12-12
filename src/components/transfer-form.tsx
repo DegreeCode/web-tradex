@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
+import { uppercaseSymbolInput } from "@/lib/symbol-input";
 
 import {
   DialogDescription,
@@ -220,7 +221,7 @@ export function TransferForm({ onDone }: { onDone: () => void }) {
               <Input
                 id="transfer-symbol"
                 value={symbol}
-                onChange={(event) => setSymbol(event.target.value.toUpperCase())}
+                onChange={(event) => setSymbol(uppercaseSymbolInput(event.target.value))}
                 placeholder="ABC"
                 autoCapitalize="characters"
                 autoComplete="off"

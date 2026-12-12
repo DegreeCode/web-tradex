@@ -138,6 +138,36 @@ test("multipart snapshots publish all rows together and discard unsubscribed in-
   assert.equal(gaps, 0);
 });
 
+test("rapid rejoining skips the old subscription's queued update and incomplete snapshot tail", (t) => {
+  const instances = mockSockets(t);
+  const socket = new TradexSocket("public");
+  t.after(() => socket.close());
+  const frames: string[] = [];
+  const gaps: string[] = [];
+  socket.onFrame(frame => frames.push(`${frame.stream}:${frame.seq}`));
+  socket.onGap(stream => gaps.push(stream));
+  socket.subscribe("disclosures");
+  socket.subscribe("tickers");
+  const transport = instances[0];
+  transport.emit("disclosures", 7, "snapshot");
+  transport.emit("tickers", 1, "snapshot");
+  socket.unsubscribe("tickers");
+  socket.subscribe("tickers");
+  transport.emit("tickers", 2);
+  transport.emit("disclosures", 8);
+  assert.deepEqual(gaps, []);
+  transport.emitFrame({ type: "snapshot", stream: "tickers", seq: 3, version: 3, part: 1, parts: 2, data: [] });
+  socket.unsubscribe("tickers");
+  socket.subscribe("tickers");
+  transport.emitFrame({ type: "snapshot", stream: "tickers", seq: 3, version: 3, part: 2, parts: 2, data: [] });
+  transport.emit("tickers", 4, "snapshot");
+  transport.emit("tickers", 5);
+  assert.deepEqual(gaps, []);
+  assert.deepEqual(frames, ["disclosures:7", "tickers:1", "disclosures:8", "tickers:4", "tickers:5"]);
+  transport.emit("tickers", 7);
+  assert.deepEqual(gaps, ["public"], "a true gap after the new snapshot still forces recovery");
+});
+
 test("a released pending ticket cannot authenticate the next private connection", async (t) => {
   const instances = mockSockets(t);
   const resolveTickets: Array<(ticket: string) => void> = [];
@@ -194,6 +224,41 @@ test("additional subscriptions wait for socket closure and respect reconnect bac
   instances[2].onopen?.();
   lateClose?.();
   assert.equal(socket.getStatus(), "open", "an old close callback cannot reset the replacement connection");
+});
+
+test("a rate-limited public command restores REST polling and retries after the command window", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const instances = mockSockets(t);
+  const socket = new TradexSocket("public");
+  t.after(() => socket.close());
+  const gaps: string[] = [];
+  socket.onGap(stream => {
+    gaps.push(stream);
+    socket.resubscribe("trades:AAA.M");
+  });
+  socket.subscribe("tickers");
+  await settle();
+  const first = instances[0];
+  first.onopen?.();
+  first.emit("tickers", 1, "snapshot");
+  socket.subscribe("trades:AAA.M");
+  const sent = first.sent.length;
+  first.emitFrame({ type: "error", code: "RATE_LIMITED" });
+  assert.equal(socket.getStatus(), "closed");
+  assert.deepEqual(gaps, ["public"]);
+  assert.equal(first.sent.length, sent, "recovery cannot send more commands to the limited stream");
+
+  socket.unsubscribe("tickers");
+  socket.subscribe("disclosures");
+  t.mock.timers.tick(59_999);
+  assert.equal(instances.length, 1);
+  t.mock.timers.tick(401);
+  assert.equal(instances.length, 2);
+  instances[1].onopen?.();
+  assert.deepEqual(instances[1].sent, [
+    { op: "subscribe", channel: "trades:AAA.M" },
+    { op: "subscribe", channel: "disclosures" },
+  ]);
 });
 
 test("expired private tickets retry with fresh tickets and consecutive handshake failures back off", async (t) => {

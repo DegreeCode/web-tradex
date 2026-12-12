@@ -128,9 +128,6 @@ export class SharedSockets {
     }
     const port = connection.port;
     this.port = port;
-    this.welcomed = false;
-    this.privateGeneration = null;
-    this.awaitingPongSince = null;
     connection.onError(() => {
       if (this.port === port) this.fallBack();
     });
@@ -138,13 +135,18 @@ export class SharedSockets {
       if (this.port === port) this.receive(event.data);
     };
     this.introduce();
-    this.welcomeTimer = setTimeout(() => {
-      if (this.port === port && !this.welcomed) this.fallBack();
-    }, WELCOME_TIMEOUT_MS);
   }
 
   /** Tells the worker who this tab is and everything it is holding. */
   private introduce(): void {
+    const port = this.port;
+    if (!port) return;
+    this.welcomed = false;
+    this.privateGeneration = null;
+    this.awaitingPongSince = null;
+    this.welcomeTimer = setTimeout(() => {
+      if (this.port === port && !this.welcomed) this.fallBack();
+    }, WELCOME_TIMEOUT_MS);
     this.send({ op: "hello", version: WS_PROTOCOL_VERSION, visible: pageVisible() });
     if (this.privateSuspended) this.send({ op: "reset-private", resetId: this.resetId });
     for (const channel of this.proxies.public.channels.keys()) this.send({ op: "subscribe", channel });
@@ -194,7 +196,9 @@ export class SharedSockets {
         this.awaitingPongSince = null;
         break;
       case "resync":
-        // The worker forgot this tab (it sat frozen past the heartbeat timeout).
+        // A worker that forgot a frozen tab replies to every queued message
+        // with resync until it sees our hello. Reconcile this burst just once.
+        if (!this.welcomed) break;
         this.markMissed();
         this.introduce();
         break;

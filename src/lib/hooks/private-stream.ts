@@ -10,7 +10,7 @@ import {
   refreshSymbolMetadata,
 } from "../market-cache";
 import { notificationFromPrivateFrame, updateNotificationCaches } from "../notification-cache";
-import { eventKeyFromTitle, parseNotificationBody } from "../notifications";
+import { notificationFacts } from "../notifications/body";
 import { invalidateBatched } from "../query-batch";
 import { readSymbolMetadataCache, runSymbolMetadataSync } from "../symbol-metadata";
 import { triggerEventQueryRoots, triggerNotificationQueryRoots } from "../trigger-events";
@@ -22,8 +22,8 @@ export function reconcileNotificationData(
   queryClient: QueryClient,
   notification: Notification,
 ) {
-  const parsed = parseNotificationBody(notification.body);
-  const event = parsed.eventKey ?? eventKeyFromTitle(notification.title);
+  const { parsed, titleEventKey } = notificationFacts(notification);
+  const event = parsed.eventKey ?? titleEventKey;
   const keys = new Set<string>(triggerNotificationQueryRoots(event));
   if (["TRADE_EXECUTED", "transfer.updated", "ISSUANCE_CREATED", "LOCKUP_RELEASE"].includes(event ?? "")) {
     for (const key of ["orders", "my-trades", "portfolio", "accounts", "nav", "nav-history", "realized-pnl", "pnl", "pnl-history", "order-groups"]) keys.add(key);
@@ -116,9 +116,12 @@ export function applyPrivateStreamFrame(queryClient: QueryClient, frame: WsFrame
     const notification = notificationFromPrivateFrame(frame);
     if (!notification) return;
     updateNotificationCaches(queryClient, notification);
-    // Updates (e.g. read state) carry no new domain event to reconcile.
     if (stream === "notification.created") {
       applyTradingNotification(queryClient, notification);
+      reconcileNotificationData(queryClient, notification);
+    } else if (notification.kind === "USER" && !notification.read && notification.version > 1 &&
+      notificationFacts(notification).parsed.eventKey === "TRADE_EXECUTED") {
+      // Core increments the batch version for each fill after the first one.
       reconcileNotificationData(queryClient, notification);
     }
     return;

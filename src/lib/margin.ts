@@ -24,6 +24,7 @@ export {
   validateLeverage,
   validateReductionQuantity,
   isActiveMarginPosition,
+  summarizeMarginPositions,
 } from "./margin/rules";
 export type { MarginRiskLevel } from "./margin/rules";
 export {

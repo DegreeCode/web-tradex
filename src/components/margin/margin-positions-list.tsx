@@ -88,12 +88,14 @@ export function MarginPositionsList({
           <EmptyState
             icon={<Layers className="size-8" />}
             title={
-              filter === "OPEN"
-                ? "보유 중인 마진 포지션이 없어요"
-                : "마진 포지션 내역이 없어요"
+              hasNextPage
+                ? "불러온 내역 중 조건에 맞는 포지션이 없어요"
+                : filter === "OPEN"
+                  ? "보유 중인 마진 포지션이 없어요"
+                  : filter === "CLOSED" ? "종료된 마진 포지션이 없어요" : "마진 포지션 내역이 없어요"
             }
             description={
-              hasNextPage && filter !== "ALL"
+              hasNextPage
                 ? "이전 포지션을 더 불러와 확인해보세요."
                 : "새 포지션을 열어 레버리지 거래를 시작해보세요."
             }

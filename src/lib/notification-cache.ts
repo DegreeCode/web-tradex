@@ -2,16 +2,54 @@
  * Applies notification changes (private frames and read mutations) to every
  * cached notification list without refetching what is already complete.
  */
-import { replaceEqualDeep, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import { replaceEqualDeep, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 
 import { apiPage } from "./api";
+import { createCursorReplay } from "./cursor-replay";
 import type { Notification, Page, WsFrame } from "./types";
 
 type NotificationChange = (
-  page: Page<Notification>, allowInsert: boolean, laterPageIds: ReadonlySet<string>, limit: number,
+  page: Page<Notification>,
+  options: { unreadOnly: boolean; allowInsert: boolean; laterPageIds: ReadonlySet<string>; limit: number },
 ) => Page<Notification>;
 type NotificationPage = Page<Notification> & { liveOverflow?: true };
 const pendingReads = new WeakMap<QueryClient, Set<(change: NotificationChange) => void>>();
+type Replay = (page: NotificationPage, allowInsert: boolean, laterPageIds: ReadonlySet<string>) => NotificationPage;
+const cursorReplay = createCursorReplay<NotificationPage>();
+export const shareNotificationPages = cursorReplay.structuralSharing;
+
+// An unread-only cache drops the row when it is read. Retain only recent
+// IDs and their read versions so delayed frames cannot add them back.
+const MAX_RECENT_READS = 256;
+const recentReads = new WeakMap<QueryClient, Map<string, number>>();
+
+function readVersions(client: QueryClient): Map<string, number> {
+  let versions = recentReads.get(client);
+  if (!versions) {
+    versions = new Map();
+    recentReads.set(client, versions);
+  }
+  return versions;
+}
+
+function rememberRead(versions: Map<string, number>, id: string, version: number): void {
+  if ((versions.get(id) ?? 0) >= version) return;
+  versions.delete(id);
+  versions.set(id, version);
+  if (versions.size > MAX_RECENT_READS) versions.delete(versions.keys().next().value!);
+}
+
+export function clearNotificationReads(client: QueryClient): void {
+  recentReads.delete(client);
+}
+
+function laterIds(pages?: NotificationPage[]): Set<string> {
+  const ids = new Set<string>();
+  for (let i = 1; pages && i < pages.length; i++) {
+    for (const row of pages[i].data) ids.add(row.notification_id);
+  }
+  return ids;
+}
 
 /** Preserve events and read actions received while an older REST page is loading. */
 export async function loadNotificationPage(
@@ -28,15 +66,28 @@ export async function loadNotificationPage(
   const recordChange = (change: NotificationChange) => { changes.push(change); };
   listeners.add(recordChange);
   try {
-    let page = await apiPage<Notification>(path, { signal: options.signal });
-    const cached = options.queryKey
-      ? queryClient.getQueryData<{ pages?: Page<Notification>[] }>(options.queryKey)
+    const response = await apiPage<Notification>(path, { signal: options.signal });
+    const { unreadOnly, cursor, queryKey } = options;
+    const page = unreadOnly ? { ...response, data: response.data.filter(row => !row.read) } : response;
+    if (!changes.length) return page;
+    const cached = !cursor && queryKey
+      ? queryClient.getQueryData<{ pages?: Page<Notification>[] }>(queryKey)
       : undefined;
-    const laterPageIds = new Set(cached?.pages?.slice(1).flatMap((page) =>
-      page.data.map((row) => row.notification_id)));
     const limit = Number(new URL(path, "http://localhost").searchParams.get("limit")) || 50;
-    for (const change of changes) page = change(page, !options.cursor, laterPageIds, limit);
-    return options.unreadOnly ? { ...page, data: page.data.filter((row) => !row.read) } : page;
+    const replay: Replay = (current, allowInsert, laterPageIds) => {
+      const scope = { unreadOnly, allowInsert, laterPageIds, limit };
+      for (const change of changes) current = change(current, scope);
+      return current;
+    };
+    const result = replay(page, !cursor, laterIds(cached?.pages));
+    if (cursor) cursorReplay.record(result, (data, cursorIndex) => {
+      const pages = data.pages.slice();
+      const later = laterIds(pages);
+      for (let i = 0; i < cursorIndex; i++) pages[i] = replay(pages[i], i === 0, later);
+      if (pages[0].liveOverflow) return { pages: [pages[0]], pageParams: data.pageParams.slice(0, 1) };
+      return { ...data, pages };
+    });
+    return result;
   } finally {
     listeners.delete(recordChange);
     if (listeners.size === 0) pendingReads.delete(queryClient);
@@ -76,6 +127,13 @@ function createdTime(row: Notification): number {
   return Number.isFinite(time) ? time : 0;
 }
 
+// Reads are monotonic within a version. A later edit (or another fill in
+// the same trade batch) advances the version and can become unread again.
+function supersedes(existing: Notification | undefined, incoming: Notification): boolean {
+  return !!existing && (existing.version > incoming.version ||
+    existing.version === incoming.version && existing.read && !incoming.read);
+}
+
 // Lists use sort=pinned: the most recently pinned rows first, then unpinned
 // rows newest first. The pin time isn't exposed, so a row that becomes pinned
 // is treated as the latest pin.
@@ -92,7 +150,7 @@ function patchPageRows(
 ): Notification[] {
   const rows = page.data;
   const existing = rows[index];
-  if (existing && existing.version > incoming.version) return rows;
+  if (supersedes(existing, incoming)) return rows;
   if (unreadOnly && incoming.read) {
     if (!existing) return rows;
     const next = rows.slice();
@@ -152,10 +210,10 @@ function locateNotification(value: unknown, incoming: Notification) {
   const indices = pages.map(page => {
     if (!Array.isArray(page?.data) || !page.page) return -1;
     const index = page.data.findIndex(row => row.notification_id === incoming.notification_id);
-    if (index >= 0) existing ??= page.data[index];
+    if (index >= 0 && !supersedes(existing, page.data[index])) existing = page.data[index];
     return index;
   });
-  const stale = Boolean(existing && incoming.version < existing.version);
+  const stale = supersedes(existing, incoming);
   const refetch = Boolean(existing && !stale && existing.pinned !== incoming.pinned &&
     (pages.length > 1 || pages[0]?.page?.has_more));
   return { record, pages, infinite, indices, existing, stale, refetch };
@@ -201,15 +259,35 @@ export function updateNotificationCache(
   return patchNotification(value, incoming, unreadOnly, allowInsert, limit, locateNotification(value, incoming));
 }
 
+function writeNotificationCache(queryClient: QueryClient, query: Query, next: unknown): void {
+  if (next === query.state.data) return;
+  // A partial patch cannot close a stream gap. setQueryData clears the
+  // invalidation that schedules the next authoritative REST refresh.
+  const invalidated = query.state.isInvalidated;
+  queryClient.setQueryData(query.queryKey, next);
+  if (invalidated) query.invalidate();
+}
+
 export function updateNotificationCaches(
   queryClient: QueryClient,
   incoming: Notification,
 ): void {
-  publishNotificationChange(queryClient, (page, allowInsert, laterPageIds, limit) =>
-    updateNotificationCache(page, incoming, false, allowInsert && !laterPageIds.has(incoming.notification_id), limit) as Page<Notification>);
-  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["notifications"] })) {
+  const versions = readVersions(queryClient);
+  const alreadyRead = () => !incoming.read && (versions.get(incoming.notification_id) ?? 0) >= incoming.version;
+  if (alreadyRead()) return;
+  if (incoming.read) rememberRead(versions, incoming.notification_id, incoming.version);
+  const targets = queryClient.getQueryCache().findAll({ queryKey: ["notifications"] })
+    .map(query => ({ query, location: locateNotification(query.state.data, incoming) }));
+  // An unread list no longer contains a row that was marked read. Check the
+  // other lists first so an old frame cannot insert it back into the badge.
+  if (targets.some(({ location }) => location.stale)) return;
+  publishNotificationChange(queryClient, (page, { unreadOnly, allowInsert, laterPageIds, limit }) => {
+    // The first REST page can reveal the version of a pending batch read.
+    const row = alreadyRead() ? { ...incoming, read: true } : incoming;
+    return updateNotificationCache(page, row, unreadOnly, allowInsert && !laterPageIds.has(row.notification_id), limit) as Page<Notification>;
+  });
+  for (const { query, location } of targets) {
     const { queryKey, state: { data: current } } = query;
-    const location = locateNotification(current, incoming);
     if (location.refetch) {
       void queryClient.invalidateQueries({ queryKey, exact: true });
       continue;
@@ -217,9 +295,7 @@ export function updateNotificationCaches(
     const unreadOnly = queryKey[1] === "unread" || queryKey[2] === "unread";
     const limit = typeof queryKey[3] === "number" ? queryKey[3] : 50;
     const next = patchNotification(current, incoming, unreadOnly, true, limit, location);
-    if (next !== current || query.state.isInvalidated || query.state.status === "error") {
-      queryClient.setQueryData(queryKey, next);
-    }
+    writeNotificationCache(queryClient, query, next);
   }
   // A truncated unread page cannot tell how many unseen rows remain after a read.
   const unread = queryClient.getQueryData<Page<Notification>>(["notifications", "unread"]);
@@ -256,21 +332,31 @@ function mapNotificationRows(
  */
 export function markNotificationsReadInCaches(
   queryClient: QueryClient,
-  ids: ReadonlySet<string> | "all",
+  ids: ReadonlySet<string> | ReadonlyMap<string, number> | "all",
 ): void {
-  const matches = (row: Notification) => ids === "all" || ids.has(row.notification_id);
-  publishNotificationChange(queryClient, (page) => ({
-    ...page,
-    data: page.data.map((row) => matches(row) && !row.read ? { ...row, read: true } : row),
-  }));
-  for (const [queryKey, current] of queryClient.getQueriesData({ queryKey: ["notifications"] })) {
-    if (!Array.isArray(queryKey)) continue;
+  const versions = readVersions(queryClient);
+  if (ids !== "all") {
+    // Versions start at one. An ID-only acknowledgement can precede the
+    // first loaded row, whose actual version is recorded when replayed.
+    for (const id of ids.keys()) rememberRead(versions, id, "get" in ids ? ids.get(id)! : 1);
+  }
+  const matches = (row: Notification) => {
+    const selected = ids === "all" || ("get" in ids
+      ? row.version <= (ids.get(row.notification_id) ?? -1)
+      : ids.has(row.notification_id));
+    if (selected) rememberRead(versions, row.notification_id, row.version);
+    return selected;
+  };
+  const markRead = (rows: Notification[], unreadOnly: boolean) => unreadOnly
+    ? rows.filter(row => !matches(row))
+    : rows.map(row => matches(row) && !row.read ? { ...row, read: true } : row);
+  publishNotificationChange(queryClient, (page, { unreadOnly }) => ({ ...page, data: markRead(page.data, unreadOnly) }));
+  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["notifications"] })) {
+    const { queryKey, state: { data: current } } = query;
     const unreadOnly = queryKey[1] === "unread" || queryKey[2] === "unread";
-    queryClient.setQueryData(queryKey, mapNotificationRows(
+    writeNotificationCache(queryClient, query, mapNotificationRows(
       current,
-      (rows) => unreadOnly
-        ? rows.filter((row) => !matches(row))
-        : rows.map((row) => (matches(row) && !row.read ? { ...row, read: true } : row)),
+      rows => markRead(rows, unreadOnly),
       unreadOnly && ids === "all",
     ));
   }
@@ -281,12 +367,17 @@ export function markNotificationsReadInCaches(
   }
 }
 
-/** Snapshot the rows known before a potentially slow read-all request begins. */
-export function notificationIdsInCaches(queryClient: QueryClient): ReadonlySet<string> {
-  const ids = new Set<string>();
+/** Snapshot versions before a potentially slow batch or read-all request. */
+export function notificationIdsInCaches(
+  queryClient: QueryClient, selected?: ReadonlySet<string>,
+): ReadonlyMap<string, number> {
+  const ids = new Map<string, number>();
   for (const [, current] of queryClient.getQueriesData({ queryKey: ["notifications"] })) {
     for (const page of notificationPages(current)) {
-      for (const row of page.data) ids.add(row.notification_id);
+      for (const row of page.data) {
+        if (selected && !selected.has(row.notification_id)) continue;
+        ids.set(row.notification_id, Math.max(ids.get(row.notification_id) ?? 0, row.version));
+      }
     }
   }
   return ids;

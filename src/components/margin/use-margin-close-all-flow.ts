@@ -21,7 +21,9 @@ import {
   marginClosureSummary,
   prepareMarginClosures,
   reconcileMarginClosures,
+  restoreMarginClosures,
   type MarginClosureAttempt,
+  type MarginClosureSnapshot,
 } from "@/lib/margin-close-all";
 
 export type ProfitLossFilter = "ALL" | "PROFIT" | "LOSS";
@@ -33,8 +35,8 @@ export type AccountProps = {
 };
 
 export type FlowProps = AccountProps & {
-  initialResults: MarginClosureAttempt[] | null;
-  onResultsChange: (results: MarginClosureAttempt[] | null) => void;
+  initialResults: MarginClosureSnapshot | null;
+  onResultsChange: (results: MarginClosureSnapshot | null) => void;
 };
 
 export function useMarginCloseAllFlow({ accountId, accountName, authenticated, initialResults, onResultsChange }: FlowProps) {
@@ -45,7 +47,7 @@ export function useMarginCloseAllFlow({ accountId, accountName, authenticated, i
   const [running, setRunning] = useState(false);
   const [checking, setChecking] = useState(false);
   const [targets, setTargets] = useState<MarginClosureAttempt[]>([]);
-  const [results, setResults] = useState<MarginClosureAttempt[] | null>(initialResults);
+  const [results, setResults] = useState(() => initialResults ? restoreMarginClosures(initialResults) : null);
   const [side, setSide] = useState<MarginSide | "ALL">("ALL");
   const [symbols, setSymbols] = useState<string[] | null>(null);
   const [profitLoss, setProfitLoss] = useState<ProfitLossFilter>("ALL");
@@ -123,7 +125,7 @@ export function useMarginCloseAllFlow({ accountId, accountName, authenticated, i
         isCurrent,
         (progress) => {
           setResults(progress);
-          rememberResults(progress);
+          onResultsChange({ attempts: progress });
           invalidateMarginQueries(queryClient);
         },
       );
@@ -144,8 +146,8 @@ export function useMarginCloseAllFlow({ accountId, accountName, authenticated, i
     }
   }
 
-  async function execute(attempts: MarginClosureAttempt[]) {
-    if (!allowed || busy.current || !attempts.some((attempt) => attempt.state === "pending")) return;
+  async function execute(attempts: MarginClosureAttempt[], mode: "initial" | "retry" = "initial") {
+    if (!allowed || busy.current || (mode === "retry" ? !retryable : !attempts.some((attempt) => attempt.state === "pending"))) return;
     busy.current = true;
     setRunning(true);
     setResults(attempts);
@@ -158,7 +160,7 @@ export function useMarginCloseAllFlow({ accountId, accountName, authenticated, i
         (position) => {
           // Keep a conservative snapshot before sending. Switching accounts must
           // not discard an uncertain request and unlock a fresh close-all later.
-          rememberResults(latest, position.position_id);
+          onResultsChange({ attempts: latest, inFlightId: position.position_id });
           noteSelfAction("TRADE_EXECUTED", position.symbol);
           // The shared API client owns retry keys; {} uses server-default slippage.
           return postIdempotentData<MarginPosition>(`/api/v1/margin/positions/${position.position_id}/closure`, {});
@@ -168,9 +170,10 @@ export function useMarginCloseAllFlow({ accountId, accountName, authenticated, i
         (progress) => {
           latest = progress;
           setResults(progress);
-          rememberResults(progress);
+          onResultsChange({ attempts: progress });
           invalidateMarginQueries(queryClient);
         },
+        mode,
       );
     } catch (error) {
       if (!isCurrent()) return;
@@ -190,25 +193,6 @@ export function useMarginCloseAllFlow({ accountId, accountName, authenticated, i
     }
   }
 
-  function rememberResults(attempts: MarginClosureAttempt[], inFlightId?: string) {
-    onResultsChange(attempts.map((attempt) => {
-      const inFlight = attempt.position.position_id === inFlightId;
-      if (inFlight) {
-        return {
-          ...attempt,
-          state: "unknown" as const,
-          error: new Error("계좌를 전환해 요청 결과를 확인하지 못했어요"),
-        };
-      }
-      if (attempt.state !== "pending") return attempt;
-      return {
-        ...attempt,
-        state: "skipped",
-        error: new Error("요청을 실행하기 전에 작업이 중단됐어요"),
-      };
-    }));
-  }
-
   function changeOpen(next: boolean) {
     if (busy.current) return;
     setOpen(next);
@@ -220,9 +204,7 @@ export function useMarginCloseAllFlow({ accountId, accountName, authenticated, i
 
   function retryUnknown() {
     if (!results) return;
-    void execute(results.map((attempt) => canRetryMarginClosure(attempt)
-      ? { ...attempt, state: "pending", error: undefined, reconciliationError: undefined }
-      : attempt));
+    void execute(results, "retry");
   }
 
   return {

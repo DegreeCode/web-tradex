@@ -4,6 +4,7 @@ export class ApiError extends Error {
   readonly requestId: string;
   readonly details?: Record<string, unknown>;
   readonly retryAfterMs?: number;
+  readonly priorMutationUnresolved: boolean;
 
   constructor(
     status: number,
@@ -12,6 +13,7 @@ export class ApiError extends Error {
     requestId = "",
     details?: Record<string, unknown>,
     retryAfterMs?: number,
+    priorMutationUnresolved = false,
   ) {
     super(message);
     this.name = "ApiError";
@@ -20,6 +22,7 @@ export class ApiError extends Error {
     this.requestId = requestId;
     this.details = details;
     this.retryAfterMs = retryAfterMs;
+    this.priorMutationUnresolved = priorMutationUnresolved;
   }
 }
 

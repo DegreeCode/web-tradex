@@ -102,6 +102,27 @@ test("an in-progress mutation keeps its key so a retry cannot duplicate it", asy
   assert.equal(keys[0], keys[1], "the original request may still commit");
 });
 
+test("timeouts and an interrupted retry preserve the transfer key until the first success", async (t) => {
+  t.after(clearIdempotencyKeys);
+  const keys: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
+    keys.push((options.headers as Record<string, string>)["Idempotency-Key"]);
+    if (keys.length === 1) return new Response(null, { status: 408 });
+    if (keys.length === 2) return Response.json({ error: { code: "ACCESS_DENIED" } }, { status: 403 });
+    return Response.json({ data: { transfer_id: "transfer_1" } });
+  });
+  const action = () => postIdempotentData("/api/v1/transfers", { amount: "1" });
+  await assert.rejects(action(), { status: 408 });
+  await Promise.all([action(), action()].map((retry) =>
+    assert.rejects(retry, { status: 403, priorMutationUnresolved: true }),
+  ));
+  await action();
+  assert.ok(keys[0]);
+  assert.deepEqual(keys, [keys[0], keys[0], keys[0]]);
+  await action();
+  assert.notEqual(keys[3], keys[0]);
+});
+
 test("definitive rejection releases a mutation key for the next attempt", async (t) => {
   t.after(clearIdempotencyKeys);
   const keys: string[] = [];

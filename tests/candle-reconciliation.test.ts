@@ -8,7 +8,7 @@ import {
 } from "../src/lib/candle-data";
 import { candleFetchTrades, candleTradeRuntimes, candleRuntime, reconcileCandleTradeSnapshot, retainCandleRuntime, updateCachedCandleQueries } from "../src/lib/candle-cache";
 import { fetchCandleSnapshot } from "../src/lib/candle-query";
-import type { PublicTrade } from "../src/lib/types";
+import type { Candle, PublicTrade } from "../src/lib/types";
 
 const base = Date.parse("2026-10-14T15:00:00Z");
 const at = (ms: number) => new Date(base + ms).toISOString();
@@ -211,6 +211,35 @@ test("a repeated WS snapshot does not double-count live trades", () => {
   } finally { unsubscribe(); client.clear(); candleTradeRuntimes.delete("REPLAY.M"); }
 });
 
+test("a 150-trade poll in a single bucket copies the 5,000-row window only once", (t) => {
+  const client = new QueryClient();
+  const key = ["candles", "REPLAY.M", "1s", 200];
+  const runtime = candleRuntime("REPLAY.M");
+  let copies = 0;
+  class Window extends Array<Candle> {
+    override slice(start?: number, end?: number) {
+      copies++;
+      return super.slice(start, end);
+    }
+  }
+  const rows = new Window();
+  const seed = rest(apply(empty(), trade(10, 1))).data[0];
+  for (let i = 0; i < 5000; i++) rows.push({ ...seed, timestamp: at(-1000 * i) });
+  const current = { ...empty(), data: rows, syncedThrough: at(100) };
+  const observer = new QueryObserver(client, { queryKey: key, initialData: current,
+    structuralSharing: false, staleTime: Infinity });
+  const unsubscribe = observer.subscribe(() => {});
+  t.after(() => { unsubscribe(); client.clear(); candleTradeRuntimes.delete("REPLAY.M"); });
+  const trades = Array.from({ length: 150 }, (_, i) => trade(100 + i, i + 2, String(i + 30)));
+  reconcileCandleTradeSnapshot(client, "REPLAY.M", trades.reverse(), 150, runtime);
+  const result = client.getQueryData<CandlePage>(key)!;
+  assert.deepEqual([result.data[0].open, result.data[0].close, result.data[0].trade_count,
+    result.data[0].volume_shares], ["20", "179", 151, "302"]);
+  assert.deepEqual(rows[0], seed, "the previous cache stays immutable");
+  assert.equal(result.data[1], rows[1]);
+  assert.equal(copies, 1);
+});
+
 test("a client behind the server cannot refetch away an already-applied live trade", () => {
   let current = apply(empty(), trade(100, 1));
   current = apply(current, trade(900, 2, "30"));
@@ -219,6 +248,20 @@ test("a client behind the server cannot refetch away an already-applied live tra
   const result = reconcileCandleSnapshot(current, rest(current), "1s", to, []);
   assert.equal(result.data[0].trade_count, 2);
   assert.equal(result.data[0].close, "30");
+});
+
+test("a REST cutoff still includes the last WS execution after PostgreSQL microsecond encoding", () => {
+  const first = apply(empty(), trade(100, 1));
+  const last = { ...trade(900, 2, "30"), timestamp: at(900).replace(".900Z", ".900123Z") };
+  const current = apply(first, last);
+  const to = candleSnapshotTo(current, base);
+  // Core binds timestamptz with pgx, which truncates fractional microseconds.
+  const dbBound = to.replace(/\.(\d{6})\d+Z$/, ".$1Z");
+  const covered = compareTradeTimestamps(last.timestamp, dbBound) < 0 ? current : first;
+  const result = reconcileCandleSnapshot(current, rest(covered), "1s", to, []);
+  assert.equal(result.data[0].trade_count, 2);
+  assert.equal(result.data[0].close, "30");
+  assert.equal(dbBound, at(900).replace(".900Z", ".900124Z"));
 });
 
 test("a truncated initial snapshot requests recovery only when its replay prefix is missing", async () => {
@@ -302,6 +345,31 @@ test("REST recovery keeps every real candle across more than one live window", a
   assert.equal(real.at(-1)?.timestamp, at(0));
   assert.ok(real.some(candle => candle.timestamp === at(1000)), "the final recovery page survives");
   assert.deepEqual(result.page, current.page, "newest-end recovery keeps the older-history cursor");
+});
+
+test("a clock-only window still recovers every page since the last archived trade", async (t) => {
+  const client = new QueryClient();
+  t.after(() => client.clear());
+  t.mock.method(Date, "now", () => base + 5_503_000);
+  const initial = { ...rest(apply(empty(), trade(100, 0))), syncedThrough: at(500),
+    page: { has_more: true, next_cursor: "older-history" } };
+  const current = advanceCandlePage(initial, "1s", at(5_500_000));
+  assert.ok(current.data.every(row => row.synthetic));
+  client.setQueryData(["candles", "REPLAY.M", "1s", 2], current);
+  const requests: URLSearchParams[] = [];
+  const rows = [5500, 5499, 5498, 0].map(second => ({ ...initial.data[0], timestamp: at(second * 1000) }));
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    const params = new URL(input).searchParams;
+    requests.push(params);
+    const more = !params.has("cursor");
+    return Response.json({ data: more ? rows.slice(0, 2) : rows.slice(2),
+      page: { has_more: more, next_cursor: more ? "next" : null } });
+  });
+  const result = await fetchCandleSnapshot(client, "REPLAY.M", "1s", 2, true, new AbortController().signal);
+  assert.deepEqual([...result.data, ...result.history ?? []].filter(row => !row.synthetic), rows);
+  assert.deepEqual(result.page, initial.page);
+  assert.deepEqual(requests.map(params => [params.get("from"), params.get("cursor")]),
+    [[at(0), null], [at(0), "next"]]);
 });
 
 test("a repeated candle cursor rejects an incomplete recovery and preserves its retry boundary", async (t) => {

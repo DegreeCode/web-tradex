@@ -21,10 +21,10 @@ import { useAccountLabels } from "@/components/account-labels";
 import { useHeldInstruments } from "@/components/held-instruments";
 import { insertTopRow } from "./top-rows";
 import { errorMessage } from "@/lib/api";
-import { changePercent, fmtCredit, fmtDateTime, fmtDecimal, fmtSigned, shortId, toNumber } from "@/lib/format";
+import { addDecimal, fmtCredit, fmtDateTime, fmtDecimal, fmtSigned, shortId, toNumber } from "@/lib/format";
 import { useAllPortfolios, useNav, useNavHistory } from "@/lib/hooks/accounts";
 import { useInstruments, useMarketState } from "@/lib/hooks/market";
-import { buildHolding, type HoldingView } from "@/lib/holdings";
+import { summarizeHoldings, valuationChange, type AccountHolding } from "@/lib/holdings";
 import type { Instrument, NavRange } from "@/lib/types";
 
 const QUICK_ACTIONS = [
@@ -38,7 +38,7 @@ function marketValue(instrument: Instrument) {
   return toNumber(instrument.market_value);
 }
 
-function holdingValue(holding: HoldingView) {
+function holdingValue(holding: AccountHolding) {
   return holding.value ?? -1;
 }
 
@@ -55,31 +55,15 @@ export default function HomePage() {
   const instrumentMap = useHeldInstruments(portfolios, instruments);
   const accountLabels = useAccountLabels(accounts);
 
-  const { stockValue, costBasis, holdings, pricesReady } = useMemo(() => {
-    let stockValue = 0;
-    let costBasis = 0;
-    let pricesReady = true;
-    const holdings: (HoldingView & { accountId: string })[] = [];
-    for (const portfolio of portfolios) {
-      for (const position of portfolio.positions) {
-        const holding = buildHolding(position, instrumentMap);
-        stockValue += holding.value ?? 0;
-        costBasis += toNumber(position.cost_basis);
-        if (holding.value === null) pricesReady = false;
-        insertTopRow(holdings, { ...holding, accountId: portfolio.account_id }, 3, holdingValue);
-      }
-    }
-    return { stockValue, costBasis, holdings, pricesReady };
+  const { holdings, unrealized, unrealizedPct, pricesReady } = useMemo(() => {
+    const holdings: AccountHolding[] = [];
+    const summary = summarizeHoldings(portfolios, instrumentMap, (row) => insertTopRow(holdings, row, 3, holdingValue));
+    return { holdings, ...summary };
   }, [portfolios, instrumentMap]);
 
   const nav = navQuery.data;
-  const totalValue = nav ? toNumber(nav.total_value) : 0;
-  const creditValue = nav ? toNumber(nav.total_credit) : 0;
-  const assetValue = nav ? toNumber(nav.asset_value) : stockValue;
-  const lockedValue = nav ? toNumber(nav.locked_credit) + toNumber(nav.locked_asset_value) : 0;
+  const lockedValue = nav ? addDecimal(nav.locked_credit, nav.locked_asset_value) : "0";
 
-  const unrealized = stockValue - costBasis;
-  const unrealizedPct = costBasis > 0 ? (unrealized / costBasis) * 100 : null;
   const valuationReady = !isLoading && !portfolioError && !instrumentsQuery.isLoading && pricesReady;
 
   const navSeries = useMemo(
@@ -89,13 +73,9 @@ export default function HomePage() {
       ),
     [navHistory.data],
   );
-  const periodChange =
+  const period =
     navSeries.length >= 2
-      ? changePercent(navSeries[0].value, navSeries[navSeries.length - 1].value)
-      : null;
-  const periodAmount =
-    navSeries.length >= 2
-      ? toNumber(navSeries[navSeries.length - 1].value) - toNumber(navSeries[0].value)
+      ? valuationChange(navSeries[0].value, navSeries[navSeries.length - 1].value)
       : null;
 
   const halted = marketState.data?.state === "GLOBAL_HALTED";
@@ -111,10 +91,10 @@ export default function HomePage() {
         <h1 className="break-words text-[13px] font-semibold text-app-gray-500">{user?.username}님의 자산</h1>
         <div className="mt-1 flex flex-wrap items-end justify-between gap-2">
           <p className="numeric min-w-0 break-all text-[clamp(1rem,6cqi,2rem)] leading-tight font-extrabold tracking-[-0.03em] text-app-gray-900">
-            {nav ? fmtDecimal(totalValue, 2) : "—"}
+            {nav ? fmtDecimal(nav.total_value, 2) : "—"}
             <span className="ml-1 text-[15px] font-bold text-app-gray-500">Credit</span>
           </p>
-          <ChangeIndicator value={periodChange} />
+          <ChangeIndicator value={period?.pct ?? null} />
         </div>
         {navQuery.isLoading ? <p role="status" className="mt-2 text-[13px] text-app-gray-500">자산 정보를 불러오는 중이에요…</p> : null}
         {navQuery.isError ? <ErrorBlock message={errorMessage(navQuery.error)} onRetry={() => void navQuery.refetch()} /> : null}
@@ -133,9 +113,9 @@ export default function HomePage() {
       <Surface className="p-5 xl:col-span-8">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-[13px] font-semibold text-app-gray-500">자산 추이</p>
-          {periodAmount !== null ? (
+          {period ? (
             <p className="numeric text-[12px] font-semibold text-app-gray-500">
-              {fmtSigned(periodAmount, 2)} Credit
+              {fmtSigned(period.amount, 2)} Credit
             </p>
           ) : null}
         </div>
@@ -171,13 +151,13 @@ export default function HomePage() {
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1">
             <span className="text-[14px] text-app-gray-500">Credit 잔액</span>
             <span className="numeric min-w-0 break-all text-right text-[14px] font-semibold text-app-gray-900">
-              {nav ? fmtCredit(creditValue, 2) : "—"}
+              {nav ? fmtCredit(nav.total_credit, 2) : "—"}
             </span>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1">
             <span className="text-[14px] text-app-gray-500">주식 평가액</span>
             <span className="numeric min-w-0 break-all text-right text-[14px] font-semibold text-app-gray-900">
-              {nav ? fmtCredit(assetValue, 2) : "—"}
+              {nav ? fmtCredit(nav.asset_value, 2) : "—"}
             </span>
           </div>
           {toNumber(nav?.margin_adjustment) !== 0 ? (
@@ -197,7 +177,7 @@ export default function HomePage() {
               ) : null}
             </span>
           </div>
-          {lockedValue > 0 ? (
+          {toNumber(lockedValue) > 0 ? (
             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-1">
               <span className="text-[14px] text-app-gray-500">예약·잠금 금액</span>
               <span className="numeric min-w-0 break-all text-right text-[14px] font-semibold text-app-gray-900">

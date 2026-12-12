@@ -17,6 +17,7 @@ import {
 import { SocketSequences } from "./sequences";
 
 const MAX_BACKOFF_MS = 30_000;
+const SUBSCRIPTION_WINDOW_MS = 60_000;
 
 /** Issues a one-time private websocket ticket over REST. */
 export async function requestWsTicket(): Promise<string> {
@@ -141,6 +142,7 @@ export class TradexSocket implements StreamSocket {
       return;
     }
     this.socket = socket;
+    let retryAfterMs = 0;
 
     socket.onopen = () => {
       if (this.socket !== socket) return;
@@ -175,6 +177,14 @@ export class TradexSocket implements StreamSocket {
       const assembled = this.sequences.assembleSnapshot(frame);
       if (!assembled) return;
       frame = assembled;
+      if (this.kind === "public" && frame.type === "error" && frame.code === "RATE_LIMITED") {
+        // Core rejects the command without naming the channel or closing the
+        // connection. Reconcile over REST and wait out the subscription window
+        // before restoring the set of channels still in demand.
+        retryAfterMs = SUBSCRIPTION_WINDOW_MS;
+        this.handleGap();
+        return;
+      }
       if (frame.type === "error" && frame.code === "SNAPSHOT_UNAVAILABLE") {
         this.handleGap();
         return;
@@ -215,8 +225,8 @@ export class TradexSocket implements StreamSocket {
       }
       // A gap handler may have closed the socket for good.
       if (generation !== this.generation) return;
+      this.scheduleReconnect(retryAfterMs);
       this.setStatus("closed");
-      this.scheduleReconnect();
     };
     socket.onerror = () => {
       if (this.socket === socket) {
@@ -280,7 +290,7 @@ export class TradexSocket implements StreamSocket {
       return;
     }
     this.channels.delete(channel);
-    this.sequences.forget(channel);
+    this.sequences.leave(channel);
     if (this.socket && this.socket.readyState === WebSocket.OPEN) this.send({ op: "unsubscribe", channel });
     if (this.kind === "public" && this.channels.size === 0) this.close();
   }
@@ -291,7 +301,7 @@ export class TradexSocket implements StreamSocket {
    * the new snapshot arrives instead of counting as a gap.
    */
   resubscribe(channel: string): void {
-    if (this.kind === "private" || !this.channels.has(channel)) return;
+    if (this.kind === "private" || this.gapClosedSocket || !this.channels.has(channel)) return;
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
     this.sequences.awaitSnapshot(channel);
     this.send({ op: "unsubscribe", channel });
@@ -316,9 +326,10 @@ export class TradexSocket implements StreamSocket {
     }
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(retryAfterMs = 0): void {
     if (this.stopped || this.timer) return;
-    const delay = Math.min(MAX_BACKOFF_MS, 1000 * 2 ** this.attempt) + Math.floor(Math.random() * 400);
+    const backoff = Math.min(MAX_BACKOFF_MS, 1000 * 2 ** this.attempt);
+    const delay = Math.max(retryAfterMs, backoff) + Math.floor(Math.random() * 400);
     this.attempt += 1;
     this.timer = setTimeout(() => {
       this.timer = null;
@@ -339,11 +350,11 @@ export class TradexSocket implements StreamSocket {
     // needs to reconcile the updates it can miss while reconnecting.
     const socket = this.socket;
     const generation = this.generation;
+    this.gapClosedSocket = true;
     this.emitGap();
     if (generation !== this.generation || this.socket !== socket) return;
     this.sequences.reset();
     if (socket && socket.readyState < WebSocket.CLOSING) {
-      this.gapClosedSocket = true;
       socket.close();
     }
   }

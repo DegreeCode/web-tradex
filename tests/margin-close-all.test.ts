@@ -13,6 +13,7 @@ import {
   marginClosureSummary,
   prepareMarginClosures,
   reconcileMarginClosures,
+  restoreMarginClosures,
   type MarginClosureAttempt,
 } from "../src/lib/margin-close-all";
 
@@ -126,6 +127,23 @@ test("close all refuses a missing account without scanning", async () => {
 
 test("close all rejects positions outside the selected account", async () => {
   await assert.rejects(prepareMarginClosures(async () => page([{ ...position("a"), account_id: "acc_other" }]), accountId, current), /계좌/);
+});
+
+test("close all refuses to offer a malformed OPEN quantity or follow it with another closure", async () => {
+  for (const quantity of ["0", "0.00000000", "-2", "invalid", "0.000000001", undefined]) {
+    const malformed = { ...position("a"), quantity } as MarginPosition;
+    let calls = 0;
+    const [result] = await executeMarginClosures(async () => {
+      calls++;
+      return malformed;
+    }, [attempt("a")], current, () => {});
+    assert.equal(calls, 1);
+    assert.equal(result.state, "unknown");
+    assert.equal(result.result, undefined);
+    assert.equal(canRetryMarginClosure(result), false);
+    assert.throws(() => marginClosureFromPosition(result, malformed));
+    await assert.rejects(prepareMarginClosures(async () => page([malformed]), accountId, current));
+  }
 });
 
 test("close all rejects malformed page data instead of offering an incomplete confirmation", async () => {
@@ -329,6 +347,9 @@ test("close all classifies only definitive 4xx errors as failures", () => {
   for (const error of [null, undefined, "offline", { status: 409 }, new ApiError(503, "MARGIN_INTEREST_PENDING", "pending")]) {
     assert.equal(marginClosureFailureState(error), "unknown");
   }
+  const timeout = new ApiError(408, "TIMEOUT", "timeout");
+  assert.equal(marginClosureFailureState(timeout), "unknown");
+  assert.equal(canRetryMarginClosure(unknownAttempt("a", timeout)), true);
 });
 
 test("close all offers retries only when the existing API helper retains the idempotency key", () => {
@@ -385,7 +406,50 @@ for (const [status, code] of [
   });
 }
 
+test("switching accounts preserves queued retries and marks only never-sent closures as skipped", () => {
+  const network = new ApiError(0, "NETWORK_ERROR", "offline");
+  const attempts = [
+    { ...attempt("done"), state: "closed" as const },
+    unknownAttempt("sending", network),
+    unknownAttempt("next", network),
+    attempt("unsent"),
+  ];
+  const restored = restoreMarginClosures({ attempts, inFlightId: "mgn_sending" });
+  assert.deepEqual(restored.map(({ state }) => state), ["closed", "unknown", "unknown", "skipped"]);
+  assert.equal(canRetryMarginClosure(restored[1]), false);
+  assert.equal(canRetryMarginClosure(restored[2]), true);
+  assert.equal(restored[2].error, network);
+  assert.equal(attempts[3].state, "pending");
+});
+
 for (const status of [401, 403, 429]) {
+  test(`retry interrupted by ${status} keeps unattempted closures unknown and eligible for retry`, async () => {
+    const network = new ApiError(0, "NETWORK_ERROR", "offline");
+    const previous = [
+      unknownAttempt("check-only"),
+      unknownAttempt("first", network),
+      unknownAttempt("second", network),
+    ];
+    const blocked = new ApiError(status, "ACCESS_DENIED", "blocked", "", undefined, undefined, true);
+    const calls: string[] = [];
+    let latest = previous;
+    await assert.rejects(executeMarginClosures(async (target) => {
+      calls.push(target.position_id);
+      throw blocked;
+    }, previous, current, (progress) => { latest = progress; }, "retry"), (error) => error === blocked);
+    assert.deepEqual(calls, ["mgn_first"]);
+    assert.deepEqual(latest.map(({ state }) => state), ["unknown", "unknown", "unknown"]);
+    assert.equal(canRetryMarginClosure(latest[1]), true);
+    assert.equal(latest[2].error, network);
+    assert.equal(canRetryMarginClosure(latest[2]), true);
+    const retried = await executeMarginClosures(async (target) => {
+      calls.push(target.position_id);
+      return { ...target, status: "CLOSED", quantity: "0" };
+    }, latest, current, () => {}, "retry");
+    assert.deepEqual(calls, ["mgn_first", "mgn_first", "mgn_second"]);
+    assert.deepEqual(retried.map(({ state }) => state), ["unknown", "closed", "closed"]);
+  });
+
   test(`close all stops on ${status} and reports pending positions as skipped`, async () => {
     const error = new ApiError(status, "ACCESS_DENIED", "blocked");
     const progress: MarginClosureAttempt[][] = [];

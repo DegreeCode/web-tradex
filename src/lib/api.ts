@@ -298,6 +298,13 @@ interface LogicalMutation {
 
 const logicalMutationKeys = new Map<string, LogicalMutation>();
 
+/** The form payload and HTTP key must have the same lifetime. */
+export function isDefinitiveMutationFailure(error: unknown): boolean {
+  return error instanceof ApiError && !error.priorMutationUnresolved &&
+    error.status >= 400 && error.status < 500 && error.status !== 408 &&
+    error.code !== "IDEMPOTENCY_KEY_REUSED" && error.code !== "IDEMPOTENCY_IN_PROGRESS";
+}
+
 /** Retry keys belong to one authenticated session, just like its cached data. */
 export function clearIdempotencyKeys(): void {
   logicalMutationKeys.clear();
@@ -313,28 +320,25 @@ async function idempotentData<T>(method: "POST" | "PATCH", path: string, body: u
   const entry: LogicalMutation = existing ?? { key: newIdempotencyKey() };
   logicalMutationKeys.set(signature, entry);
 
-  const pending = request(path, { method, body, idempotencyKey: entry.key }, encoded).then(unwrapData<T>);
+  const pending = request(path, { method, body, idempotencyKey: entry.key }, encoded)
+    .then(unwrapData<T>)
+    .then((data) => {
+      if (logicalMutationKeys.get(signature) === entry) logicalMutationKeys.delete(signature);
+      return data;
+    }, (error: unknown) => {
+      // A refusal before the idempotency lookup says nothing about a previous
+      // attempt. All concurrent callers must keep both its key and exact payload.
+      if (existing && error instanceof ApiError && [401, 403, 429].includes(error.status)) {
+        throw new ApiError(error.status, error.code, error.message, error.requestId,
+          error.details, error.retryAfterMs, true);
+      }
+      if (isDefinitiveMutationFailure(error) && logicalMutationKeys.get(signature) === entry) {
+        logicalMutationKeys.delete(signature);
+      }
+      throw error;
+    }).finally(() => { delete entry.pending; });
   entry.pending = pending;
-  try {
-    const data = await pending;
-    if (logicalMutationKeys.get(signature) === entry) logicalMutationKeys.delete(signature);
-    return data;
-  } catch (error) {
-    // A key must also survive "still in progress": the original request may
-    // commit later, so retrying with a fresh key could duplicate an order or transfer.
-    const definitiveClientFailure =
-      error instanceof ApiError &&
-      error.status >= 400 &&
-      error.status < 500 &&
-      error.code !== "IDEMPOTENCY_KEY_REUSED" &&
-      error.code !== "IDEMPOTENCY_IN_PROGRESS";
-    if (definitiveClientFailure && logicalMutationKeys.get(signature) === entry) {
-      logicalMutationKeys.delete(signature);
-    }
-    throw error;
-  } finally {
-    delete entry.pending;
-  }
+  return pending;
 }
 
 export function postIdempotentData<T>(path: string, body: unknown): Promise<T> {

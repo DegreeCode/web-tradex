@@ -72,18 +72,11 @@ export function applyTradingNotification(queryClient: QueryClient, notification:
   const nextState = NOTIFIED_SYMBOL_STATE[eventType];
   if (!nextState) return;
 
-  const known = metadataFor(readSymbolMetadataCache(), symbol);
-  if (!known) {
-    void refreshMissingSymbolMetadata(
-      queryClient, symbol, nextState, reason, notification.created_at, notification.created_at,
-    );
-    return;
-  }
   const payload = (notification as { payload?: Record<string, unknown> }).payload;
   const version = typeof payload?.version === "string" || typeof payload?.version === "number"
     ? payload.version
     : undefined;
-  applySymbolTradingState(
+  const apply = () => applySymbolTradingState(
     queryClient,
     symbol,
     nextState,
@@ -94,5 +87,11 @@ export function applyTradingNotification(queryClient: QueryClient, notification:
     notification.created_at ? Date.parse(notification.created_at) : undefined,
     version,
   );
+  if (!metadataFor(readSymbolMetadataCache(), symbol)) {
+    // Re-read the latest row and event watermark when the shared batch returns.
+    void refreshMissingSymbolMetadata(queryClient, symbol).then(apply);
+    return;
+  }
+  apply();
   void refreshSymbolMetadata(queryClient, symbol);
 }

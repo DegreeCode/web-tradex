@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
+import { uppercaseSymbolInput } from "@/lib/symbol-input";
 
 import { DelistLockupPolicy } from "@/components/exchange-policy";
 import { IconUrlField } from "@/components/symbol-icons";
@@ -138,7 +139,7 @@ function ListingForm() {
           <Input
             id="listing-symbol"
             value={symbol}
-            onChange={(event) => setSymbol(event.target.value.toUpperCase())}
+            onChange={(event) => setSymbol(uppercaseSymbolInput(event.target.value))}
             placeholder="ABC"
             maxLength={8}
             autoCapitalize="characters"

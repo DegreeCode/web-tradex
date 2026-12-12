@@ -121,7 +121,10 @@ export function usePolledSymbolTicker(symbol: string | undefined) {
   }, [symbol, signedIn, polling]);
 
   useEffect(() => {
-    if (!symbol || !ticker || signedIn || ticker.symbol !== symbol) return;
+    if (!symbol || !ticker || signedIn || ticker.symbol !== symbol) {
+      previous.current = null;
+      return;
+    }
     const before = previous.current;
     previous.current = ticker;
     const since = before ? tradeSinceTicker(before, ticker, new Date()) : null;
@@ -162,11 +165,14 @@ function awaitSnapshot(queryClient: QueryClient, symbol: string, runtime: Candle
 
 function applySymbolTradeSnapshot(
   queryClient: QueryClient, symbol: string, snapshotLimit: number, snapshot: PublicTrade[], runtime: CandleTradeRuntime,
-): void {
+): PublicTrade | undefined {
   const trades = snapshot.filter((trade) => Number.isSafeInteger(trade.sequence));
-  const sequences = trades.map((trade) => trade.sequence);
-  runtime.lastSequence = sequences.length > 0 ? Math.max(...sequences) : undefined;
-  runtime.pendingSequences.clear();
+  const latest = trades.reduce<PublicTrade | undefined>((last, trade) =>
+    !last || trade.sequence > last.sequence ? trade : last, undefined);
+  runtime.lastSequence = latest?.sequence;
+  // Only discard updates received before the initial snapshot. A subsequent
+  // poll or duplicate snapshot must not erase gaps found during a REST fetch.
+  if (!runtime.snapshotReady) runtime.pendingSequences.clear();
   // REST polls and returning socket snapshots overlap. Keep the applied sequence
   // history through outages so that neither path adds the same volume twice.
   const unseen = trades.filter((trade) => !runtime.seenSequences.has(trade.sequence));
@@ -176,6 +182,16 @@ function applySymbolTradeSnapshot(
   runtime.snapshotReady = true;
   runtime.awaitingSnapshotRecovery = false;
   resumeCandleClocks(symbol);
+  return latest;
+}
+
+function applyLiveTradePrice(queryClient: QueryClient, symbol: string, trade: PublicTrade): void {
+  updateTradePriceOverlay(symbol, trade);
+  queryClient.setQueryData<Instrument>(["instrument", symbol], (old) => {
+    if (!old) return undefined;
+    const next = applyTradePriceOverlay(old);
+    return next.last_price === old.last_price ? undefined : next;
+  });
 }
 
 export function applySymbolTradeFrame(
@@ -185,7 +201,8 @@ export function applySymbolTradeFrame(
   if (frame.type === "snapshot" && Array.isArray(frame.data)) {
     const snapshot = frame.data as PublicTrade[];
     // Core and the worker cap WS snapshots independently of the REST page size.
-    applySymbolTradeSnapshot(queryClient, symbol, TRADE_SNAPSHOT_SIZE, snapshot, runtime);
+    const latest = applySymbolTradeSnapshot(queryClient, symbol, TRADE_SNAPSHOT_SIZE, snapshot, runtime);
+    if (latest) applyLiveTradePrice(queryClient, symbol, latest);
     replaceSymbolTrades(queryClient, symbol, limit, snapshot);
     return;
   }
@@ -205,10 +222,7 @@ export function applySymbolTradeFrame(
   }
   runtime.lastSequence = trade.sequence;
   rememberTradeSequence(runtime, trade.sequence);
-  updateTradePriceOverlay(symbol, trade);
-  queryClient.setQueryData<Instrument>(["instrument", symbol], (old) =>
-    old ? applyTradePriceOverlay(old) : old,
-  );
+  applyLiveTradePrice(queryClient, symbol, trade);
   queryClient.setQueryData<Page<PublicTrade>>(["symbol-trades", symbol, limit], (old) => {
     if (!old) return old;
     if (old.data.some((row) => row.sequence === trade.sequence)) return old;

@@ -13,8 +13,26 @@ import {
   marginLimitReasonLabel,
   marginPartialFillText,
   marginSideEligible,
+  summarizeMarginPositions,
+  type MarginPosition,
 } from "../src/lib/margin";
 import { ApiError } from "../src/lib/api";
+
+test("position totals remain partial when older positions have not been loaded", () => {
+  const closed = { status: "CLOSED", collateral: "0", equity: "0", debt_value: "0" } as MarginPosition;
+  const open = { status: "OPEN", collateral: "0.1", equity: "1.23", debt_value: "9" } as MarginPosition;
+  const first = { positions: [closed], page: { has_more: true, next_cursor: "older" } };
+  const partial = summarizeMarginPositions([first]);
+  assert.equal(partial.partial, true);
+  assert.equal(partial.openCount, 0);
+  const all = summarizeMarginPositions([
+    first, { positions: [open], page: { has_more: false, next_cursor: null } },
+  ]);
+  assert.deepEqual(all, {
+    positions: [closed, open], partial: false, openCount: 1,
+    totalCollateral: "0.1", totalEquity: "1.23", totalDebt: "9",
+  });
+});
 
 test("marginSideEligible checks LONG and SHORT tiers independently", () => {
   const longOnly = { can_open: true, max_long_leverage: "2.0", max_short_leverage: "0.9" };

@@ -4,6 +4,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import NotificationsPage from "../src/app/(app)/notifications/page";
+import { notificationListOptions } from "../src/lib/hooks/notifications";
 import { fetchNextNotificationPage, loadNotificationPage, markNotificationsReadInCaches, notificationCacheNeedsRefresh, updateNotificationCaches } from "../src/lib/notification-cache";
 import type { Notification, Page } from "../src/lib/types";
 
@@ -11,6 +12,28 @@ const row: Notification = {
   notification_id: "ntf_1", kind: "USER", title: "Notice", body: "Notice", version: 1,
   pinned: false, read: false, expires_at: null, created_at: "2026-10-05T00:00:00Z", updated_at: "2026-10-05T00:00:00Z",
 };
+
+for (const append of [true, false]) {
+  test(`a live edit and a read survive ${append ? "loading" : "refreshing"} a later page`, async (t) => {
+    const client = new QueryClient();
+    t.after(() => client.clear());
+    const head = { data: [row], page: { has_more: true, next_cursor: "older" } };
+    const tail = { data: [{ ...row, notification_id: "ntf_0" }], page: { has_more: false, next_cursor: null } };
+    const observer = new InfiniteQueryObserver(client, {
+      ...notificationListOptions(false, 2),
+      initialData: append ? { pages: [head], pageParams: [null] } : { pages: [head, tail], pageParams: [null, "older"] },
+    });
+    t.mock.method(globalThis, "fetch", async (path: string) => {
+      if (!new URL(path).searchParams.has("cursor")) return Response.json(head);
+      updateNotificationCaches(client, { ...row, version: 2, title: "Edited" });
+      markNotificationsReadInCaches(client, new Set([row.notification_id]));
+      return Response.json(tail);
+    });
+    const result = await (append ? observer.fetchNextPage() : observer.refetch());
+    assert.deepEqual(result.data?.pages.map(page => page.data.map(row => [row.title, row.read])),
+      [[["Edited", true]], [["Notice", false]]]);
+  });
+}
 
 test("an emptied loaded page still renders load-more and uses the unread badge's lower bound", () => {
   const client = new QueryClient();

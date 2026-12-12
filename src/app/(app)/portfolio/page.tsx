@@ -18,10 +18,10 @@ import { PnLPanel } from "@/components/pnl-panel";
 import { Segmented } from "@/components/segmented";
 import { useAccountLabels } from "@/components/account-labels";
 import { useHeldInstruments } from "@/components/held-instruments";
-import { buildHolding } from "@/lib/holdings";
+import { summarizeHoldings, valuationChange, type AccountHolding } from "@/lib/holdings";
 import { errorMessage } from "@/lib/api";
 import {
-  changePercent,
+  addDecimal,
   fmtCredit,
   fmtDecimal,
   fmtSigned,
@@ -54,34 +54,19 @@ export default function PortfolioPage() {
   const instrumentMap = useHeldInstruments(portfolios, instrumentsQuery.data);
 
   const nav = navQuery.data;
-  const lockedCredit = nav
-    ? toNumber(nav.locked_credit)
-    : portfolios.reduce((sum, portfolio) => sum + toNumber(portfolio.locked_credit), 0);
+  const lockedCredit = nav?.locked_credit ??
+    portfolios.reduce((sum, portfolio) => addDecimal(sum, portfolio.locked_credit), "0");
 
-  const { allHoldings, stockValue, costBasis, pricesReady } = useMemo(() => {
-    const rows = portfolios.flatMap((portfolio) =>
-      portfolio.positions.map((position) => ({
-        ...buildHolding(position, instrumentMap),
-        accountId: portfolio.account_id,
-      })),
-    );
+  const { allHoldings, unrealized, unrealizedPct, pricesReady } = useMemo(() => {
+    const rows: AccountHolding[] = [];
+    const summary = summarizeHoldings(portfolios, instrumentMap, (row) => rows.push(row));
     rows.sort((a, b) => (b.value ?? -1) - (a.value ?? -1));
-    let stockValue = 0;
-    let costBasis = 0;
-    let pricesReady = true;
-    for (const holding of rows) {
-      stockValue += holding.value ?? 0;
-      costBasis += toNumber(holding.position.cost_basis);
-      if (holding.value === null) pricesReady = false;
-    }
-    return { allHoldings: rows, stockValue, costBasis, pricesReady };
+    return { allHoldings: rows, ...summary };
   }, [portfolios, instrumentMap]);
   const holdings = useMemo(() => accountFilter === "ALL"
     ? allHoldings
     : allHoldings.filter((holding) => holding.accountId === accountFilter), [allHoldings, accountFilter]);
 
-  const unrealized = stockValue - costBasis;
-  const unrealizedPct = costBasis > 0 ? (unrealized / costBasis) * 100 : null;
   const valuationReady = !isLoading && !portfolioError && !instrumentsQuery.isLoading &&
     pricesReady;
 
@@ -93,13 +78,9 @@ export default function PortfolioPage() {
       ),
     [accountFilter, navHistory.data, accountHistory.data],
   );
-  const periodChange =
+  const period =
     navSeries.length >= 2
-      ? changePercent(navSeries[0].value, navSeries[navSeries.length - 1].value)
-      : null;
-  const periodAmount =
-    navSeries.length >= 2
-      ? toNumber(navSeries[navSeries.length - 1].value) - toNumber(navSeries[0].value)
+      ? valuationChange(navSeries[0].value, navSeries[navSeries.length - 1].value)
       : null;
 
   return (
@@ -163,7 +144,7 @@ export default function PortfolioPage() {
             </span>
           </div>
         </div>
-        {!isLoading && !portfolioError && lockedCredit > 0 ? (
+        {!isLoading && !portfolioError && toNumber(lockedCredit) > 0 ? (
           <p className="mt-2 text-[12px] text-app-gray-500 break-all">
             예약·잠금 금액 {fmtCredit(lockedCredit, 2)} Credit
           </p>
@@ -176,12 +157,12 @@ export default function PortfolioPage() {
             {accountFilter === "ALL" ? "전체 자산 추이" : "계좌 자산 추이"}
           </p>
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {periodAmount !== null ? (
+            {period ? (
               <p className="numeric text-[12px] font-semibold text-app-gray-500">
-                {fmtSigned(periodAmount, 2)} Credit
+                {fmtSigned(period.amount, 2)} Credit
               </p>
             ) : null}
-            <ChangeIndicator value={periodChange} />
+            <ChangeIndicator value={period?.pct ?? null} />
           </div>
         </div>
         <div className="mt-3">

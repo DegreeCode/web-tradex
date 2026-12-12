@@ -13,7 +13,7 @@ import { symbolHref } from "@/lib/routes";
 // The parent rebuilds HoldingView objects on price updates. Compare the values
 // this row renders so unrelated ticker changes don't redraw every holding.
 export const HoldingRow = memo(function HoldingRow({ holding }: { holding: HoldingView }) {
-  const { position, value, changePct } = holding;
+  const { position, valueCredit, changePct } = holding;
   return (
     <Link
       href={symbolHref(position.symbol)}
@@ -30,7 +30,7 @@ export const HoldingRow = memo(function HoldingRow({ holding }: { holding: Holdi
         </p>
       </div>
       <div className="col-start-2 row-start-2 min-w-0 text-left sm:col-start-3 sm:row-start-1 sm:text-right">
-        <p className="numeric break-all text-[15px] font-bold text-app-gray-900">{value === null ? "—" : fmtCredit(value, 2)}</p>
+        <p className="numeric break-all text-[15px] font-bold text-app-gray-900">{valueCredit === null ? "—" : fmtCredit(valueCredit, 2)}</p>
         <div className="flex sm:justify-end">
           <ChangeIndicator value={changePct} />
         </div>
@@ -43,5 +43,5 @@ export const HoldingRow = memo(function HoldingRow({ holding }: { holding: Holdi
   const after = next.holding;
   return before.position === after.position &&
     before.instrument?.icon_url === after.instrument?.icon_url &&
-    before.value === after.value && before.changePct === after.changePct;
+    before.valueCredit === after.valueCredit && before.changePct === after.changePct;
 });
